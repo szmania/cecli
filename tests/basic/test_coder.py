@@ -1243,6 +1243,140 @@ This command will print 'Hello, World!' to the console."""
             assert "Output tokens:" in error_message
             assert "Total tokens:" in error_message
 
+    async def test_show_exhausted_error_disable_scraping_true(self):
+        """Test that show_exhausted_error does NOT offer URL when disable_scraping=True."""
+        with GitTemporaryDirectory():
+            io = InputOutput(yes=True)
+            mock_args = MagicMock()
+            mock_args.disable_scraping = True
+            coder = await Coder.create(self.GPT35, "diff", io=io, args=mock_args)
+
+            # Set up real values for the main model
+            coder.main_model.info = {
+                "max_input_tokens": 4000,
+                "max_output_tokens": 1000,
+            }
+            coder.partial_response_content = (
+                "Here's an optimized version of the factorial function:"
+            )
+            from cecli.helpers.io_proxy import IOProxy
+
+            unwrapped_io = IOProxy.unwrap(coder.io)
+            # Track if offer_url was called
+            offer_url_called = False
+            original_offer_url = unwrapped_io.offer_url
+
+            async def tracking_offer_url(url):
+                nonlocal offer_url_called
+                offer_url_called = True
+                # Still call original to not break other things
+                await original_offer_url(url)
+
+            unwrapped_io.offer_url = tracking_offer_url
+
+            # Set up done_messages and cur_messages
+            done_messages = [
+                {
+                    "role": "user",
+                    "content": "Hello, can you help me with a Python problem?",
+                },
+                {
+                    "role": "assistant",
+                    "content": "Of course! I'd be happy to help. What's the problem you're facing?",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "I need to write a function that calculates the factorial of a number."
+                    ),
+                },
+            ]
+            cur_messages = [
+                {
+                    "role": "user",
+                    "content": "Can you optimize this function for large numbers?",
+                },
+            ]
+
+            # Add messages to ConversationManager
+            for msg in done_messages:
+                ConversationService.get_manager(coder).add_message(msg, MessageTag.DONE)
+            for msg in cur_messages:
+                ConversationService.get_manager(coder).add_message(msg, MessageTag.CUR)
+
+            # Call the method
+            await coder.show_exhausted_error()
+
+            # Verify that offer_url was NOT called when disable_scraping=True
+            assert not offer_url_called, "offer_url should NOT be called when disable_scraping=True"
+
+    async def test_show_exhausted_error_disable_scraping_false(self):
+        """Test that show_exhausted_error DOES offer URL when disable_scraping=False (default)."""
+        with GitTemporaryDirectory():
+            io = InputOutput(yes=True)
+            mock_args = MagicMock()
+            mock_args.disable_scraping = False
+            coder = await Coder.create(self.GPT35, "diff", io=io, args=mock_args)
+
+            # Set up real values for the main model
+            coder.main_model.info = {
+                "max_input_tokens": 4000,
+                "max_output_tokens": 1000,
+            }
+            coder.partial_response_content = (
+                "Here's an optimized version of the factorial function:"
+            )
+            from cecli.helpers.io_proxy import IOProxy
+
+            unwrapped_io = IOProxy.unwrap(coder.io)
+            # Track if offer_url was called
+            offer_url_called = False
+            original_offer_url = unwrapped_io.offer_url
+
+            async def tracking_offer_url(url):
+                nonlocal offer_url_called
+                offer_url_called = True
+                # Still call original to not break other things
+                await original_offer_url(url)
+
+            unwrapped_io.offer_url = tracking_offer_url
+
+            # Set up done_messages and cur_messages
+            done_messages = [
+                {
+                    "role": "user",
+                    "content": "Hello, can you help me with a Python problem?",
+                },
+                {
+                    "role": "assistant",
+                    "content": "Of course! I'd be happy to help. What's the problem you're facing?",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "I need to write a function that calculates the factorial of a number."
+                    ),
+                },
+            ]
+            cur_messages = [
+                {
+                    "role": "user",
+                    "content": "Can you optimize this function for large numbers?",
+                },
+            ]
+
+            # Add messages to ConversationManager
+            for msg in done_messages:
+                ConversationService.get_manager(coder).add_message(msg, MessageTag.DONE)
+            for msg in cur_messages:
+                ConversationService.get_manager(coder).add_message(msg, MessageTag.CUR)
+
+            # Call the method
+            await coder.show_exhausted_error()
+
+            # Verify that offer_url WAS called when disable_scraping=False
+            assert offer_url_called, "offer_url should be called when disable_scraping=False"
+
     async def test_keyboard_interrupt_handling(self):
         with GitTemporaryDirectory():
             io = InputOutput(yes=True)
