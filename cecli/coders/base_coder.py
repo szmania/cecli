@@ -3516,7 +3516,9 @@ class Coder(metaclass=UsageMeta):
 
         res = "".join([line + "\n" for line in res])
         self.io.tool_error(res)
-        await self.io.offer_url(urls.token_limits)
+        # --disable-scraping also suppresses the token-limit URL offer (CLI-79)
+        if not (self.args and self.args.disable_scraping):
+            await self.io.offer_url(urls.token_limits)
 
     async def lint_edited(self, fnames, show_output=True):
         res = ""
