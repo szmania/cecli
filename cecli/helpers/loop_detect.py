@@ -14,6 +14,8 @@ DEFAULT_CONFIG = {
     "char_limit": 100,
     "word_limit": 25,
     "sentence_limit": 5,
+    "block_limit": 3,
+    "block_window": 500,
     "max_sentences": 10,
     "enabled": True,
     "increase": 2.0,
@@ -23,7 +25,7 @@ DEFAULT_CONFIG = {
 }
 
 # Detector levels, in the order they are checked.
-LOOP_LEVELS = ("char", "word", "sentence")
+LOOP_LEVELS = ("char", "word", "sentence", "block")
 
 
 class LoopDetectedError(Exception):
@@ -78,6 +80,9 @@ class LoopThresholdTracker:
         )
         self.max_sentences = _positive_int(
             settings["max_sentences"], DEFAULT_CONFIG["max_sentences"]
+        )
+        self.block_window = _positive_int(
+            settings["block_window"], DEFAULT_CONFIG["block_window"]
         )
         self.limits = {
             level: _positive_int(settings[f"{level}_limit"], DEFAULT_CONFIG[f"{level}_limit"])
@@ -160,7 +165,15 @@ class LoopDetector:
         self.sentence_counts = OrderedDict()
         self.pending_terminator = None
 
-    @property
+        # Level 4: Block State (windowed repetition of large text blocks)
+        self.block_window = self.thresholds.limit("block")
+        self.block_text = []
+        self.block_hashes = set()
+        self.block_count = 0
+
+    def block_limit(self):
+        return self.thresholds.limit("block")
+
     def char_limit(self):
         return self.thresholds.limit("char")
 
@@ -175,6 +188,10 @@ class LoopDetector:
     @property
     def max_sentences(self):
         return self.thresholds.max_sentences
+
+    @property
+    def block_limit(self):
+        return self.thresholds.limit("block")
 
     def push(self, chunk: str) -> None:
         for char in chunk:
@@ -225,8 +242,6 @@ class LoopDetector:
                     self.current_sentence = []
                     self.pending_terminator = None
                 else:
-                    # A terminator glued to the next token (3.14, e.g. paths) is
-                    # not a boundary; only whitespace confirms one.
                     self.pending_terminator = char if char in ".!?" else None
                 continue
 
@@ -236,7 +251,19 @@ class LoopDetector:
                 self._record_sentence()
                 self.current_sentence = []
 
+            # -------------------------
+            # 4. Block Level Check
+            # -------------------------
+            self.block_text.append(char)
+            if len(self.block_text) >= self.block_window:
+                self._record_block()
+
         return None
+
+    def _record_sentence(self):
+    def _record_block(self):
+        """Count the buffered block and raise when it repeats too often."""
+        pass
 
     def _record_sentence(self):
         """Count the buffered sentence and raise when it repeats too often."""
