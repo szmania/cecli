@@ -362,7 +362,7 @@ async def test_show_stream_skips_loop_detection_outside_agent_modes(edit_format)
 
     assert coder._output_loop_detected is False
     assert coder._output_loop_message == ""
-    assert coder.repetition_penalties.factors == {"char": 1.0, "word": 1.0, "sentence": 1.0}
+    assert coder.repetition_penalties.factors == {"char": 1.0, "word": 1.0, "sentence": 1.0, "block": 1.0}
 
 
 async def test_show_stream_does_not_flag_normal_stream():
@@ -491,7 +491,7 @@ def test_loop_relaxes_only_the_level_that_tripped():
 
     tracker.record_loop("sentence")
 
-    assert tracker.factors == {"char": 1.0, "word": 1.0, "sentence": 2.0}
+    assert tracker.factors == {"char": 1.0, "word": 1.0, "sentence": 2.0, "block": 1.0}
     assert tracker.limit("sentence") == DEFAULT_CONFIG["sentence_limit"] * 2
     assert tracker.limit("char") == DEFAULT_CONFIG["char_limit"]
 
@@ -517,7 +517,7 @@ def test_clean_turns_bleed_every_level_back_to_base():
     tracker.record_loop("sentence")
     tracker.record_loop("sentence")
 
-    assert tracker.factors == {"char": 2.0, "word": 2.0, "sentence": 4.0}
+    assert tracker.factors == {"char": 2.0, "word": 2.0, "sentence": 4.0, "block": 1.0}
 
     # The additive step is small next to the doubling, so a relaxed level slides
     # back down over several clean streams rather than snapping to its limits.
@@ -618,7 +618,7 @@ async def test_looping_stream_relaxes_the_level_it_tripped():
         pass
 
     assert coder._output_loop_detected is True
-    assert coder.repetition_penalties.factors == {"char": 2.0, "word": 1.0, "sentence": 1.0}
+    assert coder.repetition_penalties.factors == {"char": 2.0, "word": 1.0, "sentence": 1.0, "block": 1.0}
     assert any("Output loop detected" in w[0] for w in coder.io.warnings if w)
     assert not any("relax" in w[0].lower() for w in coder.io.warnings if w)
 
@@ -676,3 +676,97 @@ async def test_penalties_are_configured_from_the_custom_json():
     assert coder.repetition_penalties.max == 2.0
     assert coder.repetition_penalties.decrease == 0.5
     assert coder.repetition_penalties.limits["word"] == DEFAULT_CONFIG["word_limit"]
+    assert coder.repetition_penalties.limits["block"] == DEFAULT_CONFIG["block_limit"]
+
+
+# --------------------------------------------------------------------------- #
+# Block-level detection unit tests
+# --------------------------------------------------------------------------- #
+
+def test_detects_block_loop():
+    """Repeated large block of text triggers block-level detection."""
+    block = "The quick brown fox jumps over the lazy dog. " * 20  # ~480 chars
+    block += "This is part of a summary block that repeats."
+
+    detector = _detector(block_limit=3, block_window=100)
+
+    with pytest.raises(LoopDetectedError) as exc:
+        for _ in range(4):
+            detector.push(block)
+
+    assert exc.value.level == "block"
+    assert "Block loop" in str(exc.value)
+
+
+def test_block_loop_does_not_trigger_below_limit():
+    """Fewer repetitions than block_limit should not trigger."""
+    block = "The quick brown fox jumps over the lazy dog. " * 20
+    block += "Unique content that does not repeat."
+
+    detector = _detector(block_limit=3, block_window=100)
+
+    # Push 2 times - below the limit of 3
+    assert detector.push(block) is None
+    assert detector.push(block) is None
+
+
+def test_block_window_filters_small_content():
+    """Content smaller than block_window should not be tracked."""
+    small_block = "short block"
+
+    detector = _detector(block_limit=3, block_window=500)
+
+    # Push many times - each push is smaller than window
+    for _ in range(10):
+        detector.push(small_block)
+
+    # Should not detect anything since each push is too small
+    assert detector.block_hashes == set()
+
+
+def test_normal_content_does_not_trigger_block_loop():
+    """Unique multi-paragraph content should not trigger block detection."""
+    paragraphs = [
+        "First paragraph with unique content about project status.",
+        "Second paragraph discussing implementation details and next steps.",
+        "Third paragraph covering testing results and deployment plan.",
+    ]
+
+    detector = _detector(block_limit=3, block_window=100)
+
+    for para in paragraphs:
+        detector.push(para)
+
+    assert len(detector.block_hashes) == 3  # Each paragraph is unique
+
+
+def test_block_normalization_handles_whitespace():
+    """Blocks differing only in whitespace should be detected as repeats."""
+    block_a = "Summary:\n- Item 1\n- Item 2\n"
+    block_b = "  Summary:   - Item 1   - Item 2  "
+
+    detector = _detector(block_limit=2, block_window=20)
+
+    detector.push(block_a)
+    # Should trigger on second push despite whitespace differences
+    with pytest.raises(LoopDetectedError) as exc:
+        detector.push(block_b)
+
+    assert exc.value.level == "block"
+
+
+def test_block_relaxation_after_loop():
+    """After a block loop triggers, the allowance increases multiplicatively."""
+    block = "Large block of repeating text content here. " * 10
+
+    detector = _detector(block_limit=2, block_window=50)
+
+    # First loop triggers at 2 repetitions
+    with pytest.raises(LoopDetectedError) as exc:
+        for _ in range(2):
+            detector.push(block)
+
+    assert exc.value.level == "block"
+
+    # The factor for block should have increased
+    assert detector.thresholds.factors["block"] == 2.0

@@ -6,14 +6,21 @@ from collections import OrderedDict
 # partially override:
 #   ``*_limit``     repeats tolerated at each level before the stream is cancelled
 #   ``max_sentences`` size of the sentence memory used by the sentence level
+#   ``block_window`` size of the text window used by the block level detector
 #   ``enabled``     whether allowances adapt at all (False pins them at the limits)
 #   ``increase``    multiplicative growth of a level's allowance when it loops
 #   ``max``/``min`` bounds an allowance may never leave
 #   ``decrease``    additive bleed-off applied to every level after a clean stream
+#
+# Callers pass these knobs through ``custom.repetition_penalties`` in
+# .cecli.conf.yml, e.g.:
+#   custom: '{"repetition_penalties": {"block_limit": 3, "block_window": 500}}'
 DEFAULT_CONFIG = {
     "char_limit": 100,
     "word_limit": 25,
     "sentence_limit": 5,
+    "block_limit": 3,
+    "block_window": 500,
     "max_sentences": 10,
     "enabled": True,
     "increase": 2.0,
@@ -23,7 +30,7 @@ DEFAULT_CONFIG = {
 }
 
 # Detector levels, in the order they are checked.
-LOOP_LEVELS = ("char", "word", "sentence")
+LOOP_LEVELS = ("char", "word", "sentence", "block")
 
 
 class LoopDetectedError(Exception):
@@ -78,6 +85,9 @@ class LoopThresholdTracker:
         )
         self.max_sentences = _positive_int(
             settings["max_sentences"], DEFAULT_CONFIG["max_sentences"]
+        )
+        self.block_window = _positive_int(
+            settings["block_window"], DEFAULT_CONFIG["block_window"]
         )
         self.limits = {
             level: _positive_int(settings[f"{level}_limit"], DEFAULT_CONFIG[f"{level}_limit"])
@@ -160,6 +170,11 @@ class LoopDetector:
         self.sentence_counts = OrderedDict()
         self.pending_terminator = None
 
+        # Level 4: Block State (windowed repetition of large text blocks)
+        self.block_window = self.thresholds.block_window
+        self.block_text = []
+        self.block_hashes = set()
+        self.block_count = 0
     @property
     def char_limit(self):
         return self.thresholds.limit("char")
@@ -175,6 +190,10 @@ class LoopDetector:
     @property
     def max_sentences(self):
         return self.thresholds.max_sentences
+
+    @property
+    def block_limit(self):
+        return self.thresholds.limit("block")
 
     def push(self, chunk: str) -> None:
         for char in chunk:
@@ -225,8 +244,6 @@ class LoopDetector:
                     self.current_sentence = []
                     self.pending_terminator = None
                 else:
-                    # A terminator glued to the next token (3.14, e.g. paths) is
-                    # not a boundary; only whitespace confirms one.
                     self.pending_terminator = char if char in ".!?" else None
                 continue
 
@@ -236,7 +253,46 @@ class LoopDetector:
                 self._record_sentence()
                 self.current_sentence = []
 
+            # -------------------------
+            # 4. Block Level Check
+            # -------------------------
+            self.block_text.append(char)
+            if len(self.block_text) >= self.block_window:
+                self._record_block()
+
         return None
+
+    def _record_block(self):
+        """Count the buffered block and raise when it repeats too often."""
+        block_text = "".join(self.block_text).strip()
+
+        if not block_text:
+            # Nothing but whitespace: nothing to fingerprint, and clearing here
+            # keeps a whitespace-heavy stream from growing the buffer unbounded.
+            self.block_text.clear()
+            return
+
+        if len(block_text) < self.block_window:
+            return
+
+        normalized = " ".join(block_text.lower().split())
+
+        # ponytail: non-overlapping windows only align with blocks whose size is a
+        # multiple of block_window; a rolling hash over every offset would catch
+        # the rest at the cost of hashing every position.
+        block_hash = hash(normalized)
+        if block_hash in self.block_hashes:
+            self.block_count += 1
+            if self.block_count >= self.block_limit:
+                raise LoopDetectedError(
+                    f"Block loop: {normalized[:80]!r}... repeated {self.block_count} times.",
+                    level="block",
+                )
+        else:
+            self.block_hashes.add(block_hash)
+            self.block_count = 1
+
+        self.block_text.clear()
 
     def _record_sentence(self):
         """Count the buffered sentence and raise when it repeats too often."""
