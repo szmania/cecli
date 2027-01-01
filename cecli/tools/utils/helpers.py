@@ -29,15 +29,63 @@ def is_provided(value, *, treat_zero_as_missing=False):
     return True
 
 
+def is_creator_coder(coder) -> bool:
+    """Return True for the creator sub-agent or agents allowed external paths.
+
+    The creator frequently edits files outside the project root (global config,
+    user skills, hooks) and inside ``.cecli`` directories, so path guards must
+    not confine it to the project.
+    """
+    agent_config = getattr(coder, "agent_config", {}) or {}
+    if agent_config.get("creator_mode") or agent_config.get("allow_external_paths"):
+        return True
+
+    try:
+        from cecli.helpers.agents.service import AgentService
+
+        return AgentService.get_instance(coder).get_agent_name(coder) == "creator"
+    except Exception:
+        return False
+
+
+def is_path_within_root(path, root) -> bool:
+    """Return True when *path* resolves inside *root*.
+
+    Uses ``commonpath`` so sibling paths sharing a string prefix (for example
+    ``/repo-other`` and ``/repo``) are not treated as contained.
+    """
+    try:
+        common = os.path.commonpath(
+            [os.path.realpath(os.path.abspath(path)), os.path.realpath(os.path.abspath(root))]
+        )
+        return common == os.path.realpath(os.path.abspath(root))
+    except (ValueError, OSError):
+        return False
+
+
 def resolve_paths(coder, file_path):
     """Resolves absolute and relative paths for a given file path."""
     try:
+        file_path = os.path.expanduser(file_path)
         abs_path = coder.abs_root_path(file_path)
         rel_path = coder.get_rel_fname(abs_path)
         return abs_path, rel_path
     except Exception as e:
         # Wrap unexpected errors during path resolution
         raise ToolError(f"Error resolving path '{file_path}': {e}")
+
+
+def read_text_preserving_newlines(coder, abs_path):
+    """Read a file while retaining its detected CRLF line endings."""
+    content = coder.io.read_text(abs_path)
+    if content is None:
+        return None
+
+    detect_newline = getattr(coder.io, "_detect_newline", None)
+    if detect_newline and detect_newline(abs_path) == "\r\n":
+        content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    return content
 
 
 def validate_file_for_edit(coder, file_path):
@@ -57,16 +105,16 @@ def validate_file_for_edit(coder, file_path):
     if abs_path not in coder.abs_fnames:
         if abs_path in coder.abs_read_only_fnames:
             raise ToolError(
-                f"File '{file_path}' is read-only. Make editable with `ResourceManager` first."
+                f"File '{file_path}' is read-only. Make editable with `ManageResources` first."
             )
         # else:
         #    # File exists but is not in context at all
         #    raise ToolError(
-        #        f"File '{file_path}' not in context. Make editable with `ResourceManager` first."
+        #        f"File '{file_path}' not in context. Make editable with `ManageResources` first."
         #    )
 
     # Reread content immediately before potential modification
-    content = coder.io.read_text(abs_path)
+    content = read_text_preserving_newlines(coder, abs_path)
     if content is None:
         # This indicates an issue reading a file we know exists and is in context
         coder.io.tool_error(

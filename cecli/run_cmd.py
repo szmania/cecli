@@ -2,6 +2,7 @@ import asyncio
 import base64
 import os
 import platform
+import re
 import subprocess
 import sys
 from io import BytesIO
@@ -12,7 +13,12 @@ import psutil
 
 def run_cmd(command, verbose=False, error_print=None, cwd=None, should_print=True):
     try:
-        if sys.stdin.isatty() and hasattr(pexpect, "spawn") and platform.system() != "Windows":
+        if (
+            sys.stdin.isatty() is True
+            and os.isatty(0)
+            and hasattr(pexpect, "spawn")
+            and platform.system() != "Windows"
+        ):
             return run_cmd_pexpect(command, verbose, cwd, should_print=should_print)
 
         return run_cmd_subprocess(command, verbose, cwd, should_print=should_print)
@@ -25,7 +31,7 @@ def run_cmd(command, verbose=False, error_print=None, cwd=None, should_print=Tru
         return 1, error_message
 
 
-def get_windows_parent_process_name():
+def get_windows_parent_process_name(names=("pwsh.exe", "powershell.exe", "cmd.exe")):
     try:
         current_process = psutil.Process()
         while True:
@@ -33,12 +39,27 @@ def get_windows_parent_process_name():
             if parent is None:
                 break
             parent_name = parent.name().lower()
-            if parent_name in ["powershell.exe", "cmd.exe"]:
+            if parent_name in names:
                 return parent_name
             current_process = parent
         return None
     except Exception:
         return None
+
+
+def get_shell_info():
+    """Return a human-readable description of the shell cecli is running in."""
+    if platform.system() == "Windows":
+        parent_process = get_windows_parent_process_name()
+        if parent_process in ("powershell.exe", "pwsh.exe"):
+            return f"PowerShell ({parent_process})"
+
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return f"cmd.exe ({comspec})"
+
+    shell_path = os.environ.get("SHELL", "/bin/sh")
+    shell_name = os.path.basename(shell_path) or shell_path
+    return f"{shell_name} ({shell_path})"
 
 
 def run_cmd_subprocess(
@@ -54,12 +75,7 @@ def run_cmd_subprocess(
         # Determine the appropriate shell
         if platform.system() == "Windows":
             parent_process = get_windows_parent_process_name()
-            if parent_process == "powershell.exe":
-                # Silence progress/error streams at the source to prevent CLIXML
-                silenced_command = f"$ProgressPreference='SilentlyContinue'; {command}"
-                cmd_bytes = silenced_command.encode("utf-16-le")
-                encoded = base64.b64encode(cmd_bytes).decode()
-                command = f"powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {encoded}"
+            command = wrap_windows_powershell_command(command, parent_process)
         if verbose:
             print("Running command:", command)
             print("SHELL:", shell)
@@ -77,6 +93,10 @@ def run_cmd_subprocess(
             errors="replace",
             bufsize=1,  # Set bufsize to 0 for unbuffered output
             universal_newlines=True,
+            # Never inherit the TUI's stdin; a command that reads it would
+            # race Textual for keystrokes. Commands needing input go through
+            # the interactive path instead.
+            stdin=subprocess.DEVNULL,
             cwd=cwd,
         )
 
@@ -113,18 +133,14 @@ async def run_cmd_async(
     if verbose:
         print("Using run_cmd_async:", command)
 
+    raw_command = command
     shell = os.environ.get("SHELL", "/bin/sh")
     parent_process = None
 
     # Determine the appropriate shell
     if platform.system() == "Windows":
         parent_process = get_windows_parent_process_name()
-        if parent_process == "powershell.exe":
-            # Silence progress/error streams at the source to prevent CLIXML
-            silenced_command = f"$ProgressPreference='SilentlyContinue'; {command}"
-            cmd_bytes = silenced_command.encode("utf-16-le")
-            encoded = base64.b64encode(cmd_bytes).decode()
-            command = f"powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {encoded}"
+        command = wrap_windows_powershell_command(command, parent_process)
 
     if verbose:
         print("Running command:", command)
@@ -141,7 +157,7 @@ async def run_cmd_async(
             return await loop.run_in_executor(
                 None,
                 run_cmd_subprocess,
-                command,
+                raw_command,
                 verbose,
                 cwd,
                 encoding,
@@ -162,7 +178,7 @@ async def run_cmd_async(
         return await loop.run_in_executor(
             None,
             run_cmd_subprocess,
-            command,
+            raw_command,
             verbose,
             cwd,
             encoding,
@@ -190,29 +206,40 @@ async def run_cmd_async(
     reader_task = asyncio.create_task(read_stream(process.stdout))
     interrupt_task = asyncio.create_task(interrupt_event.wait())
 
-    done, pending = await asyncio.wait(
-        {reader_task, interrupt_task},
-        return_when=asyncio.FIRST_COMPLETED,
-    )
+    try:
+        done, pending = await asyncio.wait(
+            {reader_task, interrupt_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
 
-    if interrupt_task in done:
-        # Interrupted
-        for task in pending:
-            task.cancel()
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass  # process already finished
+        if interrupt_task in done:
+            # Interrupted
+            for task in pending:
+                task.cancel()
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass  # process already finished
+            await process.wait()
+            return 1, "Interrupted"
+
+        # Not interrupted, wait for process to finish
         await process.wait()
-        return 1, "Interrupted"
+        # wait for reader to finish
+        if not reader_task.done():
+            await reader_task
 
-    # Not interrupted, wait for process to finish
-    await process.wait()
-    # wait for reader to finish
-    if not reader_task.done():
-        await reader_task
+        return process.returncode, _clean_output("".join(output))
+    finally:
+        # The event waiter never completes on the normal path, and a task left
+        # parked in the event's waiter deque keeps its future (and the task)
+        # alive for as long as the coder's interrupt_event lives. Cancel and
+        # reap both tasks on every exit path instead of leaking one per command.
+        for task in (interrupt_task, reader_task):
+            if not task.done():
+                task.cancel()
 
-    return process.returncode, _clean_output("".join(output))
+        await asyncio.gather(interrupt_task, reader_task, return_exceptions=True)
 
 
 def run_cmd_pexpect(command, verbose=False, cwd=None, should_print=True):
@@ -282,3 +309,21 @@ def _clean_output(output):
             filtered.append(line)
         return "\n".join(filtered)
     return output
+
+
+def wrap_windows_powershell_command(command, parent_process):
+    """Wrap command for PowerShell (pwsh or Windows PowerShell) with CLIXML silenced."""
+    if parent_process not in ("pwsh.exe", "powershell.exe"):
+        return command
+    if re.match(
+        r'^\s*(?:"[^"]*(?:pwsh|powershell)(?:\.exe)?"|\S*(?:pwsh|powershell)(?:\.exe)?)\s+.*-EncodedCommand\s+',
+        command,
+        re.IGNORECASE,
+    ):
+        return command
+    exe = "pwsh" if parent_process == "pwsh.exe" else "powershell"
+    # Silence progress/error streams at the source to prevent CLIXML
+    silenced_command = f"$ProgressPreference='SilentlyContinue'; {command}"
+    cmd_bytes = silenced_command.encode("utf-16-le")
+    encoded = base64.b64encode(cmd_bytes).decode()
+    return f"{exe} -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {encoded}"

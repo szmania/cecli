@@ -1,0 +1,335 @@
+/* ---------------------------------------------------------------- composer */
+
+.composer {
+  padding: 0;
+}
+
+.spinner {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--accent-line-soft);
+  border-top-color: var(--accent-a);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 24px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border-strong), var(--shadow-md);
+  transition: box-shadow 0.18s ease;
+}
+
+.composer-box:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent-line-strong), var(--shadow-focus), var(--shadow-soft);
+}
+
+.composer-box textarea {
+  flex: none;
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 26px;
+  max-height: 180px;
+  padding: 5px 0;
+  border: 0;
+  outline: 0;
+  color: var(--text);
+  background: transparent;
+  font-size: 15px;
+  line-height: 1.55;
+  resize: none;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-box textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.composer-send-group {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+}
+
+.voice-btn[data-recording="true"] {
+  color: var(--accent-c);
+  background: var(--neutral-tint-hover);
+  box-shadow: 0 0 0 1px var(--accent-line-soft);
+}
+
+.voice-btn[data-recording="true"] svg {
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.voice-status[data-state="running"] .turn-dot {
+  background: var(--accent-c);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.send-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--on-accent);
+  background: var(--accent-a);
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.send-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.send-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.send-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.send-btn:disabled {
+  color: var(--text-faint);
+  background: var(--neutral-tint);
+  cursor: not-allowed;
+}
+
+.send-btn[data-mode="stop"] {
+  color: var(--inverse-text);
+  background: var(--inverse-bg);
+}
+
+.send-btn[data-mode="stop"]:hover:not(:disabled) {
+  background: var(--inverse-bg-hover);
+}
+
+.composer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 8px 0;
+}
+
+.composer-state {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 10px;
+}
+
+.retry-btn {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--text-dim);
+  background: var(--surface-muted);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.retry-btn:hover {
+  color: var(--text);
+  background: var(--neutral-tint-hover);
+}
+
+.hint {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10.8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-status {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 10.8px;
+  font-weight: 550;
+  text-transform: capitalize;
+}
+
+.turn-status[data-kind="message"] {
+  text-transform: none;
+}
+
+.turn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--neutral-dot);
+}
+
+.turn-status[data-state="running"] .turn-dot {
+  background: var(--accent-c);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.turn-status[data-state="requires_action"] {
+  color: var(--warn);
+}
+
+.turn-status[data-state="requires_action"] .turn-dot {
+  background: var(--warn);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.composer-add {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.add-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--text-dim);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.add-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.add-btn:hover {
+  color: var(--text);
+  background: var(--surface-muted);
+}
+
+.add-btn:active {
+  transform: scale(0.96);
+}
+
+.add-count {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border: 1.5px solid var(--surface);
+  border-radius: 999px;
+  color: var(--on-accent);
+  background: var(--accent-a);
+  font-size: 9px;
+  font-weight: 650;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.composer-context-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 30;
+  width: max-content;
+  min-width: 280px;
+  max-width: min(560px, calc(100vw - 48px));
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border), var(--shadow-popover);
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s;
+  pointer-events: none;
+}
+
+.composer-context-popover::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: 100%;
+  height: 10px;
+}
+
+.composer-add:hover .composer-context-popover,
+.composer-add:focus-within .composer-context-popover {
+  visibility: visible;
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.composer-context-title {
+  margin: 0 0 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.composer-context-section + .composer-context-section {
+  margin-top: 8px;
+}
+
+.composer-context-section-title {
+  margin: 0 0 3px;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.composer-context-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 180px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.composer-context-item {
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.composer-context-empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}

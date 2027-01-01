@@ -1,0 +1,320 @@
+/* --------------------------------------------------------------- markdown */
+
+.md {
+  padding-bottom: 6px;
+  color: var(--text);
+  font-size: 14.8px;
+  line-height: 1.72;
+  overflow-wrap: anywhere;
+}
+
+.md-pending {
+  white-space: pre-wrap;
+}
+
+.md > :first-child {
+  margin-top: 0;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md p {
+  margin: 0 0 12px;
+}
+
+.md h1,
+.md h2,
+.md h3 {
+  margin: 22px 0 10px;
+  color: var(--text-strong);
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+
+.md h1 { font-size: 1.5em; }
+.md h2 { font-size: 1.26em; }
+.md h3 { font-size: 1.1em; }
+
+.md strong {
+  color: var(--text-strong);
+  font-weight: 650;
+}
+
+.md em {
+  color: var(--text-dim);
+}
+
+.md del {
+  color: var(--text-muted);
+}
+
+.md a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-text-line);
+  text-underline-offset: 2px;
+}
+
+.md a:hover {
+  color: var(--accent-text-strong);
+  text-decoration-color: var(--accent-text-line-strong);
+}
+
+.md code {
+  padding: 1px 5px;
+  border-radius: 6px;
+  color: var(--code-text);
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  box-shadow: inset 0 0 0 1px var(--code-border);
+}
+
+.md ul,
+.md ol {
+  margin: 0 0 13px;
+  padding-left: 22px;
+}
+
+.md li {
+  margin: 4px 0;
+}
+
+.md li::marker {
+  color: var(--text-muted);
+}
+
+.md blockquote {
+  margin: 0 0 13px;
+  padding: 8px 14px;
+  border-left: 2px solid var(--accent-line-strong);
+  border-radius: 0 10px 10px 0;
+  color: var(--text-dim);
+  background: var(--accent-tint-subtle);
+}
+
+.md blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.md hr {
+  height: 1px;
+  margin: 20px 0;
+  border: 0;
+  background: var(--border);
+}
+
+.code-block {
+  margin: 14px 0;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--code-surface);
+  position: relative;
+}
+
+.code-block::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border);
+  pointer-events: none;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--code-header-bg);
+}
+
+.code-lang {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.code-copy {
+  padding: 3px 8px;
+  border-radius: 7px;
+  color: var(--text-muted);
+  background: transparent;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.code-copy:hover {
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 13px 15px;
+  overflow: auto;
+}
+
+.code-block code {
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  color: var(--code-block-text);
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 12.8px;
+  line-height: 1.62;
+  white-space: pre;
+}
+
+.stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  border-radius: 1px;
+  vertical-align: -0.16em;
+  background: var(--accent-a);
+  animation: blink 1.05s steps(1, end) infinite;
+}
+
+/* ------------------------------------------------------------ tables */
+
+.md-table-frame {
+  position: relative;
+  margin: 0 0 14px;
+  border-radius: 12px;
+}
+
+.md-table-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border);
+  pointer-events: none;
+}
+
+.md-table-wrap {
+  overflow-x: auto;
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.md-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.6px;
+  line-height: 1.55;
+}
+
+.md-table-wrap th,
+.md-table-wrap td {
+  padding: 8px 12px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-table-wrap th:last-child,
+.md-table-wrap td:last-child {
+  border-right: 0;
+}
+
+.md-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.md-table-wrap thead th {
+  color: var(--text-dim);
+  background: var(--surface-muted);
+  font-weight: 620;
+  white-space: nowrap;
+}
+
+.md-table-wrap tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--surface-muted) 55%, transparent);
+}
+
+.md-table-wrap th[align="center"],
+.md-table-wrap td[align="center"] {
+  text-align: center;
+}
+
+.md-table-wrap th[align="right"],
+.md-table-wrap td[align="right"] {
+  text-align: right;
+}
+
+.md-table-wrap th[align="left"],
+.md-table-wrap td[align="left"] {
+  text-align: left;
+}
+
+.md-table-wrap code {
+  white-space: nowrap;
+}
+
+/* -------------------------------------------------------------- math */
+
+.math-block {
+  display: block;
+  margin: 0 0 14px;
+  padding: 14px 18px;
+  overflow-x: auto;
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface-muted);
+  text-align: center;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.math-block .math-content {
+  display: inline-block;
+}
+
+.math-block-pending {
+  position: relative;
+  box-shadow: none;
+  color: var(--text-dim);
+}
+
+.math-block-pending::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  box-sizing: border-box;
+  border: 1px dashed var(--accent-line);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.math-block-pending .math-content::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  background: var(--accent-a);
+  animation: blink 1.05s steps(1, end) infinite;
+}
+
+.math-inline {
+  display: inline-block;
+  vertical-align: middle;
+}

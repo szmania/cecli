@@ -1,0 +1,229 @@
+/* -------------------------------------------------------------- tool cards */
+
+.tool-card {
+  margin: 9px 0 12px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--surface);
+  position: relative;
+  box-shadow: var(--shadow-card);
+}
+
+.tool-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border);
+  pointer-events: none;
+}
+
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+}
+
+.tool-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  color: var(--accent-a);
+  background: var(--accent-tint);
+}
+
+.tool-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.tool-title-wrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tool-title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13.3px;
+  font-weight: 550;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-locations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.tool-loc {
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.chip {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.chip[data-status="in_progress"] {
+  color: var(--accent-text);
+  background: var(--accent-tint);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.chip[data-status="completed"] {
+  color: var(--success-text);
+  background: var(--success-tint);
+  box-shadow: inset 0 0 0 1px var(--success-line);
+}
+
+.chip[data-status="failed"] {
+  color: var(--danger-text);
+  background: var(--danger-tint);
+  box-shadow: inset 0 0 0 1px var(--danger-line);
+}
+
+.tool-toggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.tool-toggle:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-muted);
+}
+
+.tool-toggle:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.tool-toggle svg {
+  width: 15px;
+  height: 15px;
+  transition: transform 0.18s ease;
+}
+
+.tool-card.is-open .tool-toggle svg {
+  transform: rotate(180deg);
+}
+
+.tool-body {
+  border-top: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+
+.tool-body pre {
+  max-height: 300px;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+}
+
+.tool-body code {
+  color: var(--code-text);
+  font-family: var(--font-mono);
+  font-size: 11.8px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Compact pill form used above assistant markdown. */
+.tool-card {
+  width: fit-content;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  box-shadow: none;
+}
+
+.tool-head {
+  gap: 7px;
+  padding: 3px 8px 3px 5px;
+}
+
+.tool-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+
+.tool-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.tool-title {
+  font-size: 12px;
+}
+
+.tool-card:not(.is-open) .tool-locations {
+  display: none;
+}
+
+.tool-card:not(.is-open) .tool-title-wrap {
+  flex: none;
+  max-width: 240px;
+  gap: 0;
+}
+
+.tool-card .chip {
+  padding: 1px 6px;
+  font-size: 9px;
+}
+
+.tool-toggle {
+  width: 22px;
+  height: 22px;
+}
+
+.tool-toggle svg {
+  width: 13px;
+  height: 13px;
+}
+
+.tool-card.is-open {
+  width: 100%;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.tool-card.is-open .tool-head {
+  padding: 9px 11px;
+}

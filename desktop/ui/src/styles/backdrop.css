@@ -1,0 +1,17 @@
+/* --------------------------------------------------------------- backdrop */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background:
+    /* radial-gradient(60% 42% at 50% 0%, var(--backdrop-accent) 0%, transparent 70%), */
+    /* radial-gradient(46% 38% at 86% 12%, var(--backdrop-accent-alt) 0%, transparent 72%), */
+    var(--backdrop);
+}
+
+.orb,
+.grain {
+  display: none;
+}

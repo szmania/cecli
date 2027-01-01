@@ -47,6 +47,7 @@ def test_http_client_module_matches_installed_sdk():
 def test_http_client_module_httpx_for_mcp1(monkeypatch):
     """Forcing mcp major version 1 selects httpx."""
     monkeypatch.setattr("cecli.mcp.server._get_mcp_major_version", lambda: 1)
+    pytest.importorskip("httpx")
     import httpx
 
     assert _get_http_client_module() is httpx
@@ -183,8 +184,8 @@ async def test_connect_skips_oauth_provider_when_headers_set():
     server._create_oauth_provider = AsyncMock()
 
     with (
-        patch("cecli.mcp.server.ClientSession") as MockSession,
-        patch("cecli.mcp.server.streamable_http_client") as mock_transport,
+        patch("mcp.ClientSession") as MockSession,
+        patch("mcp.client.streamable_http.streamable_http_client") as mock_transport,
         patch("cecli.mcp.server._get_http_client_module") as mock_get_module,
     ):
         mock_http_client = AsyncMock()
@@ -225,8 +226,8 @@ async def test_connect_creates_oauth_provider_when_no_headers():
     server._create_oauth_provider = AsyncMock(return_value=None)
 
     with (
-        patch("cecli.mcp.server.ClientSession") as MockSession,
-        patch("cecli.mcp.server.streamable_http_client") as mock_transport,
+        patch("mcp.ClientSession") as MockSession,
+        patch("mcp.client.streamable_http.streamable_http_client") as mock_transport,
         patch("cecli.mcp.server._get_http_client_module") as mock_get_module,
     ):
         mock_http_client = AsyncMock()

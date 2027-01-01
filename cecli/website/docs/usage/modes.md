@@ -14,7 +14,7 @@ Cecli has a few different chat modes:
 - `help` - cecli will answer questions about cecli: usage, configuration, troubleshooting, etc.
 - `agent` - cecli will autonomously explore and modify your codebase using local tools, discovering and managing the relevant files itself.
 
-By default, cecli starts in "code" mode. As you are talking, you can send individual messages in a specific mode using `/code`, `/architect`, `/ask`, `/help`, and `/agent` commands: Using these `/`-commands applies just to that particular message. Your next message will go back to the active mode (usually "code" mode by default).
+By default, cecli starts in "agent" mode. As you are talking, you can send individual messages in a specific mode using `/code`, `/architect`, `/ask`, `/help`, and `/agent` commands: Using these `/`-commands applies just to that particular message. Your next message will go back to the active mode (usually "agent" mode by default).
 
 You can switch the active mode in a sticky way with the `/chat-mode <mode>` command:
 
@@ -60,8 +60,8 @@ You can activate agent mode in several ways:
 ### What agent mode provides
 
 - **Autonomous file management**: cecli discovers and manages relevant files itself, rather than relying only on the files you explicitly add.
-- **Enhanced context management**: entering agent mode enables context management for large files, and you can tune it with `/context-management` and `/context-blocks`.
-- **Skills**: loading, including, excluding, and removing skills is only available in agent mode (`/load-skill`, `/include-skill`, `/exclude-skill`, `/remove-skill`, `/import-skill`).
+- **Enhanced context management**: entering agent mode enables context management for large files, and you can tune it with `/context-management`.
+- **Skills**: loading, including, excluding, removing, and importing skills is only available in agent mode (`/skills load`, `/skills include`, `/skills exclude`, `/skills remove`, `/skills import`).
 - **Sub-agents**: delegate sub-tasks to specialized sub-agents for parallel or focused work.
 - **Dedicated agent model**: choose a separate model for agent mode with `--agent-model` or `/agent-model`.
 

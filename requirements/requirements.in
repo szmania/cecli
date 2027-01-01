@@ -32,8 +32,17 @@ xxhash>=3.6.0
 beautifulsoup4>=4.13.4
 pypandoc>=1.15
 
+# browser automation and JavaScript-rendered scraping
+# Fork widens browser-harness's websockets pin so cecli can stay on websockets>=16.
+# Published to PyPI as cecli-browser-harness; PyPI rejects direct git URL dependencies.
+cecli-browser-harness>=0.1.13.post1 ; python_version >= "3.11"
+
 # storage/caching
-chromadb>=1.5.9
+# direct ONNX embedder + sqlite-vec storage for /help and memory
+sqlite-vec>=0.1.6
+tokenizers>=0.15.0
+numpy>=1.26.4
+onnxruntime>=1.14.1
 diskcache>=5.6.3
 
 # general string parsing
@@ -42,6 +51,11 @@ jsonschema>=4.25.0
 PyYAML>=6.0.2
 tomli>=2.3.0; python_version <= "3.10"
 tomlkit>=0.14.0
+
+# scheduler cron expressions (workflows)
+croniter>=6.0.5
+# zoneinfo needs an IANA tz database and Windows ships none, so pull it from PyPI there
+tzdata>=2024.1; platform_system == "Windows"
 
 # search & replace in legacy modes
 diff-match-patch>=20241021
@@ -70,6 +84,9 @@ textual>=8.2.8
 # server utilities
 blinker>=1.9.0
 websockets>=16.1.1
+# uvloop has no Windows or PyPy support; uvicorn pulls it in elsewhere, but pin it here so
+# requirements.txt keeps the platform guard instead of forcing it on unsupported targets
+uvloop>=0.22.1 ; platform_python_implementation != "PyPy" and sys_platform != "cygwin" and sys_platform != "win32"
 
 # file system lookup aids (OPTIONAL: only used for fuzzy model-name search; imported lazily in cecli/models.py)
 # TODO: split into a `[search]` extra (requirements-search.in) - safe because imports are lazy

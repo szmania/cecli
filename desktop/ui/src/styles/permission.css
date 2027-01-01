@@ -1,0 +1,149 @@
+/* -------------------------------------------------------------- permission */
+
+.permission-region {
+  width: 100%;
+  max-width: 820px;
+  margin: 0;
+  padding: 0 20px 12px;
+}
+
+.permission-card {
+  width: 100%;
+  max-width: 760px;
+  margin: 0;
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: var(--warning-surface);
+  box-shadow: inset 0 0 0 1px var(--warning-line), var(--shadow-warning);
+  animation: rise 0.22s ease;
+}
+
+.perm-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.perm-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  color: var(--warn);
+  background: var(--warning-tint);
+}
+
+.perm-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.perm-titles {
+  min-width: 0;
+}
+
+.perm-title {
+  margin: 0;
+  color: var(--warning-text);
+  font-size: 13.6px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+.perm-tool {
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--warning-text-dim);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perm-question {
+  max-height: 150px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: 10px;
+  color: var(--text-dim);
+  background: var(--surface);
+  font-size: 12.6px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: inset 0 0 0 1px var(--warning-line-soft);
+}
+
+.perm-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.perm-option {
+  padding: 8px 14px;
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--surface);
+  font-size: 12.7px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.perm-option:hover:not(:disabled) {
+  background: var(--surface-muted);
+  box-shadow: inset 0 0 0 1px var(--muted-line);
+}
+
+.perm-option--allow {
+  color: var(--success-text-strong);
+  background: var(--success-tint);
+  box-shadow: inset 0 0 0 1px var(--success-line-strong);
+}
+
+.perm-option--reject {
+  color: var(--text-muted);
+  background: var(--surface);
+}
+
+.perm-option.is-chosen {
+  box-shadow: var(--shadow-inset-success), inset 0 0 0 1px var(--border-strong);
+}
+
+.perm-option--allow.is-chosen {
+  box-shadow: var(--shadow-inset-success), inset 0 0 0 1px var(--success-line-strong);
+}
+
+.perm-option:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.perm-option.is-chosen:disabled {
+  opacity: 1;
+}
+
+.perm-status {
+  margin: 11px 0 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.perm-status[data-kind="allow_once"],
+.perm-status[data-kind="allow_always"] {
+  color: var(--success-text);
+}
+
+.perm-status[data-kind="reject_once"],
+.perm-status[data-kind="reject_always"] {
+  color: var(--danger-text);
+}
+
+.permission-card.is-resolved {
+  opacity: 0.72;
+}

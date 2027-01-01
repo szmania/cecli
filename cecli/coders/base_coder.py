@@ -7,7 +7,6 @@ import hashlib
 import json
 import locale
 import math
-import mimetypes
 import os
 import platform
 import re
@@ -39,10 +38,21 @@ from cecli.commands import Commands, SwitchCoderSignal
 from cecli.decoding import safe_open
 from cecli.exceptions import LiteLLMExceptions
 from cecli.helpers import command_parser, command_queue, coroutines, nested, responses
-from cecli.helpers.conversation import ConversationService, MessageTag
+from cecli.helpers.conversation import (
+    ConversationService,
+    MessageTag,
+    is_harness_message,
+    mark_untrusted_harness_tags,
+    wrap_context,
+)
 from cecli.helpers.file_system import FileSystemService
 from cecli.helpers.io_proxy import IOProxy
-from cecli.helpers.loop_detect import LoopDetectedError, LoopDetector
+from cecli.helpers.llms.media import media_part_for_file, supports_media
+from cecli.helpers.loop_detect import (
+    LoopDetectedError,
+    LoopDetector,
+    LoopThresholdTracker,
+)
 from cecli.helpers.memory_control import trim_memory
 from cecli.helpers.observations.service import ObservationService
 from cecli.helpers.profiler import TokenProfiler
@@ -62,11 +72,10 @@ from cecli.reasoning_tags import (
 )
 from cecli.repo import ANY_GIT_ERROR, GitRepoProxy
 from cecli.repomap import RepoMap
-from cecli.report import update_error_prefix
 from cecli.run_cmd import run_cmd_async
 from cecli.tools.utils.output import print_tool_response
 from cecli.tools.utils.registry import ToolRegistry
-from cecli.utils import copy_tool_call, format_tokens, is_image_file
+from cecli.utils import copy_tool_call, format_tokens, is_media_file, safe_relpath
 
 from ..dump import dump  # noqa: F401
 from ..prompts.utils.registry import PromptObject, PromptRegistry
@@ -281,9 +290,6 @@ class Coder(metaclass=UsageMeta):
     message_tokens_received = 0
     message_cached_tokens = 0
     message_cost_deferred = None
-    add_cache_headers = False
-    cache_warming_thread = None
-    num_cache_warming_pings = 0
     suggest_shell_commands = True
     detect_urls = True
     ignore_mentions = None
@@ -291,8 +297,8 @@ class Coder(metaclass=UsageMeta):
     commit_language = None
     file_watcher = None
     mcp_manager = None
-    run_one_completed = True
     compact_context_completed = True
+    _drain_queue_after_command = False
     suppress_announcements_for_next_prompt = False
     tool_reflection = False
     last_user_message = ""
@@ -314,8 +320,6 @@ class Coder(metaclass=UsageMeta):
     large_file_token_threshold = (
         25000  # Files larger than this will be truncated when context management is enabled
     )
-
-    ok_to_warm_cache = False
 
     # Weak reference to TUI app instance (when running in TUI mode)
     tui = None
@@ -385,7 +389,6 @@ class Coder(metaclass=UsageMeta):
             use_kwargs.update(kwargs)  # override passed kwargs
 
             kwargs = use_kwargs
-            from_coder.ok_to_warm_cache = False
 
         res = None
         if (
@@ -405,6 +408,18 @@ class Coder(metaclass=UsageMeta):
                 # Preserve TUI ref in all child coders
                 if from_coder.tui:
                     res.tui = from_coder.tui
+
+                # The scheduler is an active service owned by the primary
+                # coder: a switch runs inside the same event loop, so carry it
+                # over (and rebind its coder) instead of leaking a ticking
+                # zombie onto the retired coder. Recreations that keep the
+                # uuid are switches/reloads; sub-agents spawn with a fresh
+                # uuid, and a stopped scheduler (reload) is never handed on.
+                scheduler = getattr(from_coder, "scheduler", None)
+                if scheduler is not None and scheduler.running and res.uuid == from_coder.uuid:
+                    from_coder.scheduler = None
+                    res.scheduler = scheduler
+                    scheduler.coder = res
 
                 # Sub-agents get a dedicated, independent MCP manager so they
                 # can rebuild a custom tool list (their own LocalServer tools /
@@ -483,9 +498,7 @@ class Coder(metaclass=UsageMeta):
         map_max_line_length=100,
         commands=None,
         summarizer=None,
-        map_refresh="auto",
-        cache_prompts=False,
-        num_cache_warming_pings=0,
+        map_refresh="files",
         suggest_shell_commands=True,
         chat_language=None,
         commit_language=None,
@@ -564,11 +577,11 @@ class Coder(metaclass=UsageMeta):
         self.suggest_shell_commands = suggest_shell_commands
         self.detect_urls = detect_urls
         self.args = args
+        self.original_kwargs = {}
 
         # Init metadata should not persist between initializations
         self.init_metadata = {}
 
-        self.num_cache_warming_pings = num_cache_warming_pings
         self.mcp_manager = mcp_manager
         self.enable_context_compaction = enable_context_compaction
 
@@ -651,9 +664,6 @@ class Coder(metaclass=UsageMeta):
 
         self.stream = stream and self.get_active_model().streaming and not self.manual_copy_paste
 
-        if cache_prompts and self.get_active_model().cache_control:
-            self.add_cache_headers = True
-
         self.show_diffs = show_diffs
 
         # Initialize all registry sub systems
@@ -672,6 +682,8 @@ class Coder(metaclass=UsageMeta):
         self._queue_counter = 0
         self._queue_lock = threading.Lock()
         self._processing_queue = False
+        self._active_queue_prompt = None
+        self._drain_queue_after_command = False
 
         self.data_cache = {
             "repo": {"last_key": "", "read_only_count": None},
@@ -725,6 +737,15 @@ class Coder(metaclass=UsageMeta):
         # Allow sub-agent classes to override the working root (multi-project workspaces).
         if root is not None:
             self.root = os.path.normpath(os.path.abspath(root))
+
+        # Outside a git repo with no files in context there is nothing to derive
+        # a root from. Fall back to the primary workspace (sub-agents) or the
+        # process working directory so tools that pass root as their subprocess
+        # cwd never receive an empty path.
+        if not self.root:
+            self.root = utils.safe_abs_path(
+                primary_root or getattr(self, "primary_root", None) or os.getcwd()
+            )
 
         # A sub-agent may operate on a different base path than its parent. In
         # that case its repo must be scoped to *this* root (per-base-path),
@@ -868,19 +889,29 @@ class Coder(metaclass=UsageMeta):
             pass
 
         self.custom = customizations
+
+        # Owns the loop-detection settings and how much repetition is currently
+        # allowed; handed to every stream's detectors.
+        self.repetition_penalties = LoopThresholdTracker(
+            config=nested.getter(self.custom, "repetition_penalties", None)
+        )
+
         self.file_diffs = nested.getter(self.args, "file_diffs", True)
 
-        if nested.getter(self.custom, "prompt_map.all", None):
-            prompts = PromptRegistry.get_prompt(nested.getter(self.custom, "prompt_map.all"))
-            prompt_obj = PromptObject(prompts)
-            Coder._prompt_cache[self.prompt_format] = prompt_obj
+        custom_all_prompt = nested.getter(self.custom, "prompt_map.all", None)
+        if custom_all_prompt:
+            for prompt_name in PromptRegistry.list_available_prompts():
+                prompts = PromptRegistry.get_prompt_with_overlay(prompt_name, custom_all_prompt)
+                Coder._prompt_cache[prompt_name] = PromptObject(prompts)
 
-        if nested.getter(self.custom, f"prompt_map.{self.prompt_format}", None):
-            prompts = PromptRegistry.get_prompt(
-                nested.getter(self.custom, f"prompt_map.{self.prompt_format}")
-            )
-            prompt_obj = PromptObject(prompts)
-            Coder._prompt_cache[self.prompt_format] = prompt_obj
+        custom_format_prompt = nested.getter(self.custom, f"prompt_map.{self.prompt_format}", None)
+
+        if custom_format_prompt:
+            prompts = PromptRegistry.get_prompt(self.prompt_format)
+            if custom_all_prompt:
+                prompts = PromptRegistry.merge_prompt_overlay(prompts, custom_all_prompt)
+            prompts = PromptRegistry.merge_prompt_overlay(prompts, custom_format_prompt)
+            Coder._prompt_cache[self.prompt_format] = PromptObject(prompts)
 
         # validate the functions jsonschema
         if self.functions:
@@ -983,13 +1014,9 @@ class Coder(metaclass=UsageMeta):
         if reasoning_effort:
             settings_items.append(f"reasoning {reasoning_effort}")
 
-        # Prompt cache
-        if self.add_cache_headers or main_model.caches_by_default:
-            settings_items.append("prompt cache")
-
         # Infinite output
-        if main_model.info.get("supports_assistant_prefill") and self.verbose:
-            settings_items.append("infinite output")
+        # if main_model.info.get("supports_assistant_prefill") and self.verbose:
+        #    settings_items.append("infinite output")
 
         # Copy/paste mode
         if self.copy_paste_mode:
@@ -1019,10 +1046,6 @@ class Coder(metaclass=UsageMeta):
                 refresh = self.repo_map.refresh
                 env_items.append(f"map ({map_tokens} tokens, {refresh} refresh)")
                 repo_map_tokens = map_tokens
-            else:
-                env_items.append("repo-map disabled")
-        else:
-            env_items.append("repo-map disabled")
 
         sections["Environment"] = {"items": env_items}
         # --- CAPABILITIES ---
@@ -1033,8 +1056,11 @@ class Coder(metaclass=UsageMeta):
             from cecli.helpers.agents.service import AgentService
 
             registry = AgentService.get_registry()
-            if registry:
-                capabilities["Subagents"] = sorted(registry.keys())
+            # Workflow agents belong to isolated trees, so they are not
+            # advertised as general-purpose subagent types.
+            subagents = sorted(name for name in registry if not name.startswith("wf:"))
+            if subagents:
+                capabilities["Subagents"] = subagents
         except Exception:
             pass
 
@@ -1062,7 +1088,7 @@ class Coder(metaclass=UsageMeta):
             if mcp_servers:
                 capabilities["Servers"] = mcp_servers
 
-        if capabilities:
+        if capabilities and not getattr(self.args, "tui", False):
             # sections["Extensions"] = {"subsections": capabilities}
             sections["Environment"]["subsections"] = capabilities
 
@@ -1270,7 +1296,7 @@ class Coder(metaclass=UsageMeta):
             edit_file_names = set()
 
             for fname, content in self.get_abs_fnames_content():
-                if not is_image_file(fname):
+                if not is_media_file(fname):
                     relative_fname = self.get_rel_fname(fname)
                     file_prompt = "\n"
                     file_prompt += relative_fname
@@ -1338,7 +1364,7 @@ class Coder(metaclass=UsageMeta):
         # Handle regular read-only files
         for fname in sorted_fnames:
             content = self.io.read_text(fname)
-            if content is not None and not is_image_file(fname):
+            if content is not None and not is_media_file(fname):
                 relative_fname = self.get_rel_fname(fname)
                 prompt += "\n"
                 prompt += relative_fname
@@ -1380,7 +1406,7 @@ class Coder(metaclass=UsageMeta):
 
         # Handle stub files
         for fname in sorted_stub_fnames:
-            if not is_image_file(fname):
+            if not is_media_file(fname):
                 relative_fname = self.get_rel_fname(fname)
                 prompt += "\n"
                 prompt += f"{relative_fname} (stub)"
@@ -1558,62 +1584,61 @@ class Coder(metaclass=UsageMeta):
         else:
             return None
 
-    def get_images_message(self, fnames):
-        supports_images = self.get_active_model().info.get("supports_vision")
-        supports_pdfs = self.get_active_model().info.get(
-            "supports_pdf_input"
-        ) or self.get_active_model().info.get("max_pdf_size_mb")
-
-        # https://github.com/BerriAI/litellm/pull/6928
-        supports_pdfs = (
-            supports_pdfs or "claude-3-5-sonnet-20241022" in self.get_active_model().name
-        )
-
-        if not (supports_images or supports_pdfs):
-            return []
-
+    def get_media_messages(self, fnames):
+        """Build user messages for non-text files (image/audio/video/document)."""
+        info = self.get_active_model().info
         messages = []
+
         for fname in fnames:
-            if not is_image_file(fname):
+            media = media_part_for_file(fname, detail="high")
+
+            if not media:
                 continue
 
-            mime_type, _ = mimetypes.guess_type(fname)
-            if not mime_type:
+            part, kind, _mime_type = media
+
+            if not supports_media(info, kind):
                 continue
 
-            with safe_open(fname, "rb") as image_file:
-                encoded_string = base64.b64encode(image_file.read()).decode("utf-8")
-            image_url = f"data:{mime_type};base64,{encoded_string}"
             rel_fname = self.get_rel_fname(fname)
+            label = {
+                "image": "Image file",
+                "audio": "Audio file",
+                "video": "Video file",
+                "file": "File",
+            }[kind]
+            content = [
+                {"type": "text", "text": f"{label}: {rel_fname}"},
+                part,
+            ]
 
-            content = []
-            if mime_type.startswith("image/") and supports_images:
-                content = [
-                    {"type": "text", "text": f"Image file: {rel_fname}"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": image_url, "detail": "high", "format": mime_type},
-                    },
-                ]
-            elif mime_type == "application/pdf" and supports_pdfs:
-                content = [
-                    {"type": "text", "text": f"PDF file: {rel_fname}"},
-                    {"type": "image_url", "image_url": image_url},
-                ]
+            ConversationService.get_files(self).add_media_file(fname, kind)
 
-            if content:
-                # Register image file with ConversationFiles for tracking
-                ConversationService.get_files(self).add_image_file(fname)
-
-                messages.append({"role": "user", "content": content, "image_file": fname})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": content,
+                    "media_file": fname,
+                    "media_kind": kind,
+                    "image_file": fname,
+                }
+            )
 
         return messages
+
+    def get_images_message(self, fnames):
+        """Backward-compatible alias for :meth:`get_media_messages`."""
+        return self.get_media_messages(fnames)
 
     async def run_stream(self, user_message):
         self.io.user_input(user_message)
         self.init_before_message()
         async for chunk in self.send_message(user_message):
             yield chunk
+
+        # Stream-driven interfaces bypass run_one(), so drain the queue here
+        # to keep queued prompts processing after the request completes.
+        await self.process_prompt_queue()
 
     def init_before_message(self):
         self.coder_edited_files = set()
@@ -1632,16 +1657,7 @@ class Coder(metaclass=UsageMeta):
         if not self.io.confirmation_in_progress_event.is_set():
             await self.io.confirmation_in_progress_event.wait()
 
-        if self.linear_output:
-            return await self._run_linear(with_message, preproc)
-
-        if self.io.prompt_session:
-            from prompt_toolkit.patch_stdout import patch_stdout
-
-            with patch_stdout(raw=True):
-                return await self._run_parallel(with_message, preproc)
-        else:
-            return await self._run_parallel(with_message, preproc)
+        return await self._run_linear(with_message, preproc)
 
     async def _run_linear(self, with_message=None, preproc=True):
         try:
@@ -1710,195 +1726,6 @@ class Coder(metaclass=UsageMeta):
         finally:
             await self.io.stop_task_streams()
 
-    async def _run_parallel(self, with_message=None, preproc=True):
-        try:
-            if with_message:
-                self.io.user_input(with_message)
-                await self.run_one(with_message, preproc)
-                return self.partial_response_content
-
-            # Initialize state for task coordination
-            self.input_running = True
-            self.output_running = True
-            self.user_message = ""
-
-            # Cancel any existing tasks
-            await self.io.stop_task_streams()
-
-            # Start the input and output tasks
-            input_task = asyncio.create_task(self.input_task(preproc))
-            output_task = asyncio.create_task(self.output_task(preproc))
-
-            try:
-                # Wait for both tasks to complete or for one to raise an exception
-                done, pending = await asyncio.wait(
-                    [input_task, output_task], return_when=asyncio.FIRST_EXCEPTION
-                )
-
-                # Check for exceptions
-                for task in done:
-                    if task.exception():
-                        raise task.exception()
-
-            except (SwitchCoderSignal, SystemExit):
-                # Re-raise SwitchCoder to be handled by outer try block
-                raise
-            finally:
-                # Signal tasks to stop
-                self.input_running = False
-                self.output_running = False
-
-                # Cancel tasks
-                input_task.cancel()
-                output_task.cancel()
-
-                # Wait for tasks to finish
-                try:
-                    await asyncio.gather(input_task, output_task, return_exceptions=True)
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    pass
-
-                # Ensure IO tasks are properly cancelled
-                await self.io.stop_task_streams()
-
-            await self.auto_save_session()
-        except EOFError:
-            return
-        finally:
-            await self.io.stop_task_streams()
-
-    async def input_task(self, preproc):
-        """
-        Handles input creation/recreation and user message processing.
-        This task manages the input loop and coordinates with output_task.
-        """
-        while self.input_running:
-            try:
-                # Wait for commands to finish
-                if not self.commands.cmd_running_event.is_set():
-                    await self.commands.cmd_running_event.wait()
-                    continue
-
-                # Wait for input task completion
-                if self.io.input_task and self.io.input_task.done():
-                    try:
-                        _result = self.io.input_task.result()
-                        user_message = (
-                            _result[0]
-                            if isinstance(_result, tuple) and len(_result) == 2
-                            else _result
-                        )
-
-                        # Defer to confirmation handler to fix Windows event loop race.
-                        if not self.io.confirmation_in_progress_event.is_set():
-                            pass
-                        # Set user message for output task
-                        elif not self.io.acknowledge_confirmation():
-                            if user_message:
-                                self.user_message = user_message
-                                await self.auto_save_session()
-                            else:
-                                self.user_message = ""
-                                await self.io.stop_task_streams()
-
-                    except (asyncio.CancelledError, KeyboardInterrupt):
-                        self.user_message = ""
-                        await self.io.stop_task_streams()
-
-                # Check if we should show announcements
-                if (
-                    self.io.confirmation_in_progress_event.is_set()
-                    and not self.user_message
-                    and not coroutines.is_active(self.io.input_task)
-                    and (not coroutines.is_active(self.io.output_task) or not self.io.placeholder)
-                ):
-                    if not self.suppress_announcements_for_next_prompt:
-                        self.show_announcements()
-                    self.suppress_announcements_for_next_prompt = True
-
-                    if self.message_cost_deferred and not self.io.spinner_active:
-                        self.io.tool_output(self.message_cost_deferred)
-                        self.message_cost_deferred = None
-
-                    # Stop spinner before showing announcements or getting input
-                    self.io.stop_spinner()
-                    self.copy_context()
-
-                # Check if we should recreate input
-                if not coroutines.is_active(self.io.input_task):
-                    self.io.ring_bell()
-                    await self.io.recreate_input()
-
-                await asyncio.sleep(0.1)  # Small yield to prevent tight loop
-
-            except (SwitchCoderSignal, SystemExit):
-                raise
-            except Exception as e:
-                if self.verbose or self.args.debug:
-                    print(e)
-
-    async def output_task(self, preproc):
-        """
-        Handles output task generation and monitoring.
-        This task manages the output loop and coordinates with input_task.
-        """
-        while self.output_running:
-            try:
-                # Wait for commands to finish
-                if not self.commands.cmd_running_event.is_set():
-                    await self.commands.cmd_running_event.wait()
-                    continue
-
-                # Check if we have a user message to process
-                if self.user_message and not self.io.get_confirmation_acknowledgement():
-                    user_message = self.user_message
-                    self.user_message = ""
-
-                    # Create output task for processing
-                    self.io.output_task = asyncio.create_task(self.generate(user_message, preproc))
-
-                    # Start spinner for output task
-                    self.io.start_spinner("Processing...", coder_uuid=getattr(self, "uuid", None))
-                    await self.io.recreate_input()
-
-                # Monitor output task
-                if self.io.output_task:
-                    if self.io.output_task.done():
-                        exception = self.io.output_task.exception()
-                        if exception:
-                            if isinstance(exception, SwitchCoderSignal):
-                                await self.io.output_task
-                                raise exception
-
-                            self.io.tool_error(f"Error during generation: {exception}")
-                            if self.verbose:
-                                traceback.print_exception(
-                                    type(exception), exception, exception.__traceback__
-                                )
-
-                        # Stop spinner when processing task completes
-                        self.io.stop_spinner()
-
-                        # And stop monitoring the output task
-                        await self.io.stop_output_task()
-
-                await self.auto_save_session()
-                await asyncio.sleep(0.1)  # Small yield to prevent tight loop
-
-            except KeyboardInterrupt:
-                self.io.stop_spinner()
-                self.keyboard_interrupt()
-                await self.io.stop_task_streams()
-            except (SwitchCoderSignal, SystemExit):
-                raise
-            except Exception as e:
-                self.error_code = 1
-                traceback_str = traceback.format_exc()
-                update_error_prefix(traceback_str)
-
-                if self.verbose or self.args.debug:
-                    print(e)
-
     async def generate(self, user_message, preproc):
         await asyncio.sleep(0.1)
         self.interrupt_event.clear()
@@ -1934,14 +1761,12 @@ class Coder(metaclass=UsageMeta):
                     await self.compact_context_if_needed()
                     self.compact_context_completed = True
 
-            self.run_one_completed = False
             await self.run_one(user_message, preproc)
             self.show_undo_hint()
         except asyncio.CancelledError:
             # Don't show undo hint if cancelled
             raise
         finally:
-            self.run_one_completed = True
             self.compact_context_completed = True
             self.io.stop_spinner()
             # Trim memory in the background so it doesn't stall the event loop
@@ -2001,9 +1826,6 @@ class Coder(metaclass=UsageMeta):
             try:
                 return await self.commands.run(inp, coder=self, **run_kwargs)
             finally:
-                # Dispatch can return early (unknown/ambiguous command) or
-                # raise without ever running a command; the gate must still be
-                # reopened or the input/output loops park forever.
                 self.commands.cmd_running_event.set()
 
         await self.check_for_file_mentions(inp)
@@ -2013,6 +1835,68 @@ class Coder(metaclass=UsageMeta):
 
     def wrap_user_input(self, inp):
         return inp
+
+    async def process_prompt_queue(self, preproc=True):
+        """Drain the coder's prompt queue in FIFO order.
+
+        Re-entrant calls return immediately. Each item is activated before it
+        runs so an interrupt can put it back at the front of the queue, and
+        failures are isolated so one prompt does not abort the rest.
+        """
+        if self._processing_queue:
+            return
+
+        def warn_paused():
+            remaining = command_queue.get_queue_length(self)
+            self.io.tool_warning(
+                f"Queue processing interrupted. {remaining} prompt(s) remain"
+                " queued; use /queue run to resume."
+            )
+
+        from cecli.helpers.agents.service import AgentService
+
+        self._processing_queue = True
+        try:
+            while True:
+                item = command_queue.dequeue_for_processing(self)
+                if item is None:
+                    break
+
+                self.io.tool_output(f"Processing queued prompt (id: {item['id']})...")
+                self.io.user_input(item["text"])
+                try:
+                    await self.generate(item["text"], preproc)
+                    interrupt_event = getattr(self, "interrupt_event", None)
+                    if interrupt_event is not None and interrupt_event.is_set() is True:
+                        command_queue.requeue_active_prompt(self)
+                        warn_paused()
+                        break
+                except (asyncio.CancelledError, KeyboardInterrupt):
+                    command_queue.requeue_active_prompt(self)
+                    warn_paused()
+                    raise
+                except SwitchCoderSignal as switch:
+                    if not getattr(self, "parent_uuid", ""):
+                        raise
+
+                    service = AgentService.get_instance(self)
+                    info = service.sub_agents.get(self.uuid)
+                    if info is None:
+                        raise
+
+                    await service.switch_sub_agent_coder(info, switch, preproc)
+                    return
+                except SystemExit:
+                    raise
+                except Exception as e:
+                    command_queue.clear_active_prompt(self)
+                    self.io.tool_error(f"Error processing queued prompt (id: {item['id']}): {e}")
+                    continue
+
+                command_queue.clear_active_prompt(self)
+        finally:
+            self._drain_queue_after_command = False
+            command_queue.finish_processing(self)
 
     async def run_one(self, user_message, preproc):
         self.init_before_message()
@@ -2029,6 +1913,9 @@ class Coder(metaclass=UsageMeta):
         if self.commands.is_command(user_message) and not self.commands.is_test_command(
             user_message
         ):
+            if self._processing_queue or self._drain_queue_after_command:
+                self._drain_queue_after_command = False
+                await self.process_prompt_queue(preproc)
             return
 
         if not self.commands.is_command(user_message):
@@ -2087,6 +1974,8 @@ class Coder(metaclass=UsageMeta):
                     message = None
                 else:
                     message = self.reflected_message
+                    if message and not is_harness_message(message):
+                        message = wrap_context("reflection", message)
             elif self.stop_on_empty:
                 await self.auto_save_session(force=True)
                 break
@@ -2100,19 +1989,10 @@ class Coder(metaclass=UsageMeta):
 
             await self.auto_save_session(force=True)
 
-        # Move to the next queued prompt (CLI-33) only after the current message
-        # has fully completed, so the queue drains within run_one() instead of
+        # Drain any queued prompts (CLI-33) only after the current message has
+        # fully completed, so the queue is processed within run_one() instead of
         # being watched by the generation loops.
-        if self.prompt_queue and not self._processing_queue:
-            self._processing_queue = True
-            try:
-                item = command_queue.dequeue_prompt(self)
-            finally:
-                self._processing_queue = False
-
-            if item is not None:
-                self.io.tool_output(f"Processing queued prompt (id: {item['id']})...")
-                await self.run_one(item["text"], preproc)
+        await self.process_prompt_queue(preproc)
 
         if not await HookIntegration.call_end_hooks(self):
             self.io.tool_warning("Execution stopped by end hook")
@@ -2195,11 +2075,12 @@ class Coder(metaclass=UsageMeta):
     # Old summarization system removed - using context compaction logic instead
 
     async def compact_context_if_needed(self, force=False, message=""):
+        if self.enable_context_compaction or self.auto_memory:
+            # Trigger background observation/reflection check
+            await ObservationService.get_instance(self).check_and_trigger()
+
         if not self.enable_context_compaction:
             return
-
-        # Trigger background observation/reflection check
-        await ObservationService.get_instance(self).check_and_trigger()
 
         manager = ConversationService.get_manager(self)
         done_messages = manager.get_messages_dict(MessageTag.DONE)
@@ -2222,13 +2103,13 @@ class Coder(metaclass=UsageMeta):
         is_min_size = all_tokens >= self.context_compaction_max_tokens
 
         # Condition 2: Percentage check (is chat history a significant part of the context?)
-        is_worth_by_percentage = all_tokens > 0 and (compactable_tokens / all_tokens) >= 0.20
+        is_worth_by_percentage = all_tokens > 0 and (compactable_tokens / all_tokens) >= 0.15
 
         # Condition 3: Absolute savings check (would compacting save enough tokens to fit?)
         tokens_over_limit = all_tokens - (self.context_compaction_max_tokens or all_tokens)
         potential_savings = compactable_tokens * 0.90
-        is_worth_by_absolute_savings = (
-            tokens_over_limit > 0 and potential_savings >= tokens_over_limit
+        is_worth_by_absolute_savings = tokens_over_limit > 0 and potential_savings >= (
+            tokens_over_limit * 0.50
         )
 
         if not force:
@@ -2240,6 +2121,32 @@ class Coder(metaclass=UsageMeta):
                     "Skipping compaction: Not enough chat history to make a difference. Use /drop to remove files."
                 )
                 return
+
+        # Compaction can only shrink the conversation buckets counted above.
+        # If the fixed context (files added to the chat, repo map, system
+        # prompt, rules, tool schemas) already meets the limit on its own,
+        # summarizing cannot bring the context under the limit. Bail out with
+        # guidance instead of churning every turn, which is what a large file
+        # added to the chat otherwise causes.
+        non_compactable_tokens = all_tokens - compactable_tokens
+
+        if (
+            self.context_compaction_max_tokens
+            and non_compactable_tokens >= self.context_compaction_max_tokens
+            and not force
+        ):
+            if getattr(self, "_compaction_noop_warning_time", 0) + 300 < time.time():
+                self._compaction_noop_warning_time = time.time()
+                self.io.tool_warning(
+                    "Compaction cannot reduce the context: the fixed context (files in the"
+                    f" chat, repo map, prompts) is already ~{non_compactable_tokens:,}"
+                    f" tokens, at or above the ~{self.context_compaction_max_tokens:,} token"
+                    " compaction limit."
+                )
+                self.io.tool_output("- Use /drop to remove unneeded files from the chat")
+                self.io.tool_output("- Use /clear to clear the chat history")
+
+            return
 
         message_tokens = done_tokens + cur_tokens
         file_tokens = diff_tokens + file_context_tokens
@@ -2292,7 +2199,13 @@ class Coder(metaclass=UsageMeta):
                 manager.clear_tag(tag)
 
                 if tag == MessageTag.DONE:
-                    manager.queue_message(message_dict={"role": "user", "content": text}, tag=tag)
+                    manager.queue_message(
+                        message_dict={
+                            "role": "user",
+                            "content": wrap_context("compaction_summary", text),
+                        },
+                        tag=tag,
+                    )
                     manager.queue_message(
                         message_dict={
                             "role": "assistant",
@@ -2322,9 +2235,10 @@ class Coder(metaclass=UsageMeta):
                     manager.queue_message(
                         message_dict={
                             "role": "user",
-                            "content": (
+                            "content": wrap_context(
+                                "compaction_summary",
                                 "Here is a summary of our current goals and historical"
-                                f" context:\n{text}"
+                                f" context:\n{text}",
                             ),
                         },
                         tag=tag,
@@ -2351,18 +2265,28 @@ class Coder(metaclass=UsageMeta):
                     for msg in reversed(latest_messages):
                         manager.add_message(msg, tag=tag)
 
-                    # Fire memorizer after successful compaction
-                    if self.auto_memory and self.edit_format not in ["subagent"]:
-                        from cecli.helpers.memory.utils import invoke_memorizer
+                    compaction_summaries.append(f"[{tag}] {text}")
 
-                        asyncio.create_task(invoke_memorizer(self, additional_context=text))
-
+            compaction_summaries = []
             await self._rate_limit_sleep()
             if done_tokens > self.context_compaction_max_tokens or done_tokens > cur_tokens:
                 await summarize_and_update(done_messages, MessageTag.DONE)
 
             if cur_tokens > self.context_compaction_max_tokens or cur_tokens > done_tokens:
                 await summarize_and_update(cur_messages, MessageTag.CUR)
+
+            # Fire memorizer once with the combined compaction summary
+            if compaction_summaries and self.auto_memory and self.edit_format not in ["subagent"]:
+                from cecli.helpers.memory.utils import invoke_memorizer
+
+                combined_summary = "\n\n".join(compaction_summaries)
+                coroutines.fire_and_forget(
+                    invoke_memorizer(
+                        self,
+                        additional_context=f"Compaction summary:\n{combined_summary}",
+                        force=True,
+                    )
+                )
 
             manager.clear_tag(MessageTag.DIFFS)
             manager.clear_tag(MessageTag.FILE_CONTEXTS)
@@ -2556,7 +2480,7 @@ class Coder(metaclass=UsageMeta):
             language = user_lang
         else:
             # Default if no specific lang detected
-            language = "the same language they are using"
+            language = "the user's most recently used language"
 
         if self.fence[0] == "`" * 4:
             quad_backtick_reminder = (
@@ -2621,77 +2545,17 @@ class Coder(metaclass=UsageMeta):
         chunks = self.format_chat_chunks()
         return chunks
 
-    def warm_cache(self, chunks):
-        if not self.add_cache_headers:
-            return
-        if not self.num_cache_warming_pings:
-            return
-        if not self.ok_to_warm_cache:
-            return
-
-        delay = 5 * 60 - 5
-        delay = float(os.environ.get("CECLI_CACHE_KEEPALIVE_DELAY", delay))
-        self.next_cache_warm = time.time() + delay
-        self.warming_pings_left = self.num_cache_warming_pings
-        self.cache_warming_chunks = chunks
-
-        if self.cache_warming_thread:
-            return
-
-        def warm_cache_worker():
-            while self.ok_to_warm_cache:
-                time.sleep(1)
-                if self.warming_pings_left <= 0:
-                    continue
-                now = time.time()
-                if now < self.next_cache_warm:
-                    continue
-
-                self.warming_pings_left -= 1
-                self.next_cache_warm = time.time() + delay
-
-                kwargs = dict(self.get_active_model().extra_params) or dict()
-                kwargs["max_tokens"] = 1
-
-                try:
-                    completion = litellm.completion(
-                        model=self.get_active_model().name,
-                        messages=ConversationService.get_manager(self).get_messages_dict(),
-                        stream=False,
-                        **kwargs,
-                    )
-                except Exception as err:
-                    self.io.tool_warning(f"Cache warming error: {str(err)}")
-                    continue
-
-                cache_hit_tokens = getattr(
-                    completion.usage, "prompt_cache_hit_tokens", 0
-                ) or getattr(completion.usage, "cache_read_input_tokens", 0)
-
-                if self.verbose:
-                    self.io.tool_output(f"Warmed {format_tokens(cache_hit_tokens)} cached tokens.")
-
-        self.cache_warming_thread = threading.Timer(0, warm_cache_worker)
-        self.cache_warming_thread.daemon = True
-        self.cache_warming_thread.start()
-
-        return chunks
-
     async def check_tokens(self, messages):
         """Check if the messages will fit within the model's token limits."""
         input_tokens = self.get_active_model().token_count(messages)
-        max_input_tokens = self.get_active_model().info.get("max_input_tokens") or 0
+        max_input_tokens = self.get_active_model().info.get("max_input_tokens") or 256000
 
         if max_input_tokens and input_tokens >= max_input_tokens:
             if (
                 self.enable_context_compaction
                 and input_tokens >= self.context_compaction_max_tokens * 0.95
             ):
-                self.io.tool_output(
-                    f"Estimated chat context of {input_tokens:,} tokens exceeds the"
-                    f" {max_input_tokens:,} token limit. Attempting to compact..."
-                )
-                await self.compact_context_if_needed(force=True)
+                await self.compact_context_if_needed()
 
                 # After compaction, re-format messages and re-check tokens
                 messages = self.format_messages()
@@ -2704,13 +2568,12 @@ class Coder(metaclass=UsageMeta):
                 if getattr(self, "_last_compaction_warning_time", 0) + 300 < time.time():
                     self._last_compaction_warning_time = time.time()
                     self.io.tool_error(
-                        f"Your estimated chat context of {input_tokens:,} tokens still exceeds the"
-                        f" {max_input_tokens:,} token limit for {self.get_active_model().name}!"
+                        f"Your estimated chat context of {input_tokens:,} tokens exceeds the"
+                        f" {max_input_tokens:,} token limit for {self.get_active_model().name}"
                     )
                     self.io.tool_output("To reduce the chat context:")
                     self.io.tool_output("- Use /drop to remove unneeded files from the chat")
                     self.io.tool_output("- Use /clear to clear the chat history")
-                    self.io.tool_output("- Break your code into smaller files")
                     self.io.tool_output(
                         "It's probably safe to try and send the request, most providers won't charge if"
                         " the context limit is exceeded."
@@ -2806,6 +2669,7 @@ class Coder(metaclass=UsageMeta):
 
             if self.stream:
                 self.mdstream = True
+                self._markdown_renderer = None
             else:
                 self.mdstream = None
         else:
@@ -2828,7 +2692,7 @@ class Coder(metaclass=UsageMeta):
                 except EmptyResponseError:
                     self.io.tool_warning(self.empty_llm_tool_warning())
 
-                    retry_config = models._parse_retry_config(self.get_active_model().retries)
+                    retry_config = models.parse_retry_config(self.get_active_model().retries)
                     retry_on_empty = retry_config["retry_on_empty"]
 
                     if not retry_on_empty:
@@ -2855,11 +2719,9 @@ class Coder(metaclass=UsageMeta):
                         exhausted = True
                         break
 
-                    retry_config = models._parse_retry_config(self.get_active_model().retries)
+                    retry_config = models.parse_retry_config(self.get_active_model().retries)
 
-                    should_retry = ex_info.retry
-                    if ex_info.name == "ServiceUnavailableError":
-                        should_retry = should_retry or retry_config["retry_on_unavailable"]
+                    should_retry, _ = models.parse_model_error(retry_config, err)
 
                     if should_retry:
                         retry_delay *= retry_config["retry_backoff_factor"]
@@ -2868,6 +2730,7 @@ class Coder(metaclass=UsageMeta):
 
                     if not should_retry:
                         self.mdstream = None
+                        self._markdown_renderer = None
                         await self.check_and_open_urls(err, ex_info.description)
                         break
 
@@ -2908,16 +2771,20 @@ class Coder(metaclass=UsageMeta):
                 except Exception as err:
                     self.error_code = 1
                     self.mdstream = None
+                    self._markdown_renderer = None
                     lines = traceback.format_exception(type(err), err, err.__traceback__)
                     self.io.tool_warning("".join(lines))
                     self.io.tool_error(str(err))
                     return
         finally:
             if self.mdstream:
-                content_to_show = (
-                    "" if self.tui and self.tui() else self.live_incremental_response(True)
-                )
-                self.stream_wrapper(content_to_show, final=True)
+                if self.markdown_output_enabled():
+                    self.update_markdown_stream(final=True)
+                else:
+                    content_to_show = (
+                        "" if self.tui and self.tui() else self.live_incremental_response(True)
+                    )
+                    self.stream_wrapper(content_to_show, final=True)
             self.mdstream = None
 
             # Ensure any waiting spinner is stopped
@@ -2965,7 +2832,10 @@ class Coder(metaclass=UsageMeta):
         if interrupted:
             # Always add to conversation manager
             ConversationService.get_manager(self).add_message(
-                message_dict=dict(role="user", content="^C KeyboardInterrupt"),
+                message_dict=dict(
+                    role="user",
+                    content=wrap_context("keyboard_interrupt", "^C KeyboardInterrupt"),
+                ),
                 tag=MessageTag.CUR,
                 force=True,
                 promotion=ConversationService.get_manager(self).DEFAULT_TAG_PROMOTION_VALUE,
@@ -3059,7 +2929,10 @@ class Coder(metaclass=UsageMeta):
         shared_output = await self.run_shell_commands()
         if shared_output:
             ConversationService.get_manager(self).add_message(
-                message_dict=dict(role="user", content=shared_output),
+                message_dict=dict(
+                    role="user",
+                    content=wrap_context("shell_output", shared_output),
+                ),
                 tag=MessageTag.CUR,
                 force=True,  # Force update existing message
                 promotion=ConversationService.get_manager(self).DEFAULT_TAG_PROMOTION_VALUE,
@@ -3187,7 +3060,8 @@ class Coder(metaclass=UsageMeta):
                 tool_name_from_schema = nested.getter(tool, "function.name")
                 if (
                     tool_name_from_schema
-                    and tool_name_from_schema.lower() == unprefixed_tool_name.lower()
+                    and responses.sanitize_tool_name(tool_name_from_schema).lower()
+                    == responses.sanitize_tool_name(unprefixed_tool_name).lower()
                 ):
                     # Find the McpServer instance that will be used for communication
                     for server in self.mcp_manager:
@@ -3248,6 +3122,7 @@ class Coder(metaclass=UsageMeta):
                     continue
 
                 tool_id_set.add(tool_call.id)
+                self.io.tool_call_event(tool_call.id, "in_progress")
 
                 try:
                     # Arguments can be a stream of JSON objects.
@@ -3409,6 +3284,10 @@ class Coder(metaclass=UsageMeta):
         # with a "missing required parameter" error.
         arguments = responses.coerce_tool_structure(arguments)
 
+        # Providers require a provider-safe tool name, so the name coming back
+        # from the model may not be the name the MCP server advertises.
+        name = responses.original_tool_name(name)
+
         return await session.call_tool(name=name, arguments=arguments)
 
     async def process_tool_calls(self, tool_call_response):
@@ -3430,9 +3309,13 @@ class Coder(metaclass=UsageMeta):
         if tool_groups:
             self._print_tool_call_info(server_tool_calls=tool_groups)
 
-        # 4. Ask for user confirmation
-        if not await self.io.confirm_ask("Run tools?", group_response="Run MCP Tools"):
-            return False
+        # 4. Local read-only tool calls are auto-approved; write tools and
+        # external server tools still ask before running.
+        if self._tool_calls_need_confirmation(tool_groups):
+            if not await self.io.confirm_ask(
+                "Approve tool calls?", group_response="Approve Tool Calls"
+            ):
+                return False
 
         # 5. Execute tools
         self.interrupt_event.clear()
@@ -3449,7 +3332,20 @@ class Coder(metaclass=UsageMeta):
         tool_responses = []
         for server, server_responses in tool_responses_by_server.items():
             for tool_response in server_responses:
+                content = tool_response.get("content")
+                if isinstance(content, str):
+                    tool_response["content"] = mark_untrusted_harness_tags(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            part["text"] = mark_untrusted_harness_tags(part["text"])
+
                 tool_responses.append(tool_response)
+                self.io.tool_call_event(
+                    tool_response["tool_call_id"],
+                    "completed",
+                    result=tool_response.get("content"),
+                )
 
                 ConversationService.get_manager(self).add_message(
                     message_dict=tool_response,
@@ -3461,12 +3357,43 @@ class Coder(metaclass=UsageMeta):
 
         return bool(tool_responses)
 
+    def _tool_calls_need_confirmation(self, tool_groups):
+        """Return True when a tool-call batch still requires explicit approval.
+
+        Local tools outside ``write_tools`` only read state, so they run without
+        prompting. Local write tools and external MCP server tools keep the
+        existing approval prompt.
+        """
+        write_tools = getattr(self, "write_tools", None)
+
+        for server, tool_calls in tool_groups.items():
+            if not isinstance(server, LocalServer):
+                return True
+
+            if not write_tools:
+                continue
+
+            for tool_call in tool_calls:
+                tool_name = responses.unprefix_tool_name(nested.getter(tool_call, "function.name"))[
+                    1
+                ]
+                if tool_name.lower() in write_tools:
+                    return True
+
+        return False
+
     def _print_tool_call_info(self, server_tool_calls):
         """Print information about an MCP tool call."""
         # self.io.tool_output("Preparing to run MCP tools", bold=False)
 
         for server, tool_calls in server_tool_calls.items():
             for tool_call in tool_calls:
+                self.io.tool_call_event(
+                    tool_call.id,
+                    "pending",
+                    name=tool_call.function.name,
+                    arguments=tool_call.function.arguments,
+                )
                 try:
                     if ToolRegistry.get_tool(tool_call.function.name.lower()):
                         ToolRegistry.get_tool(tool_call.function.name.lower()).format_output(
@@ -3498,6 +3425,7 @@ class Coder(metaclass=UsageMeta):
 
     def get_tool_list(self):
         """Get a flattened list of all MCP tools with server prefixes, filtered by registered_servers."""
+        responses.register_tool_names(self.mcp_tools)
         tool_list = []
         if self.mcp_tools:
             for server_name, server_tools in self.mcp_tools:
@@ -3514,14 +3442,10 @@ class Coder(metaclass=UsageMeta):
                     if server_name.lower() == "local":
                         # Apply per-instance tool name filtering
                         tool_name = tool.get("function", {}).get("name", "")
-                        if (
-                            self.registered_tools["excluded"]
-                            and tool_name.lower() in self.registered_tools["excluded"]
-                        ):
-                            continue
-                        if (
-                            self.registered_tools["included"]
-                            and tool_name.lower() not in self.registered_tools["included"]
+                        if not ToolRegistry.is_tool_allowed(
+                            tool_name,
+                            self.registered_tools["included"],
+                            self.registered_tools["excluded"],
                         ):
                             continue
 
@@ -3621,10 +3545,6 @@ class Coder(metaclass=UsageMeta):
 
         return res
 
-    def __del__(self):
-        """Cleanup when the Coder object is destroyed."""
-        self.ok_to_warm_cache = False
-
     def _release_response_buffers(self):
         """Drop per-turn LLM stream data now that the turn has completed.
 
@@ -3650,6 +3570,8 @@ class Coder(metaclass=UsageMeta):
         if self.partial_response_consolidated:
             response = self.partial_response_consolidated[0]
         elif not self.stream:
+            if not self.partial_response_chunks:
+                return
             response = self.partial_response_chunks[0]
         else:
             response = litellm.stream_chunk_builder(self.partial_response_chunks)
@@ -3671,9 +3593,11 @@ class Coder(metaclass=UsageMeta):
         msg = response_dict["choices"][0]["message"]
 
         if self.partial_response_tool_calls:
-            msg["tool_calls"] = [_tool_call_to_dict(tc) for tc in self.partial_response_tool_calls]
+            msg["tool_calls"] = [
+                self._tool_call_to_dict(tc) for tc in self.partial_response_tool_calls
+            ]
         elif self.partial_response_function_call:
-            msg["function_call"] = _function_call_to_dict(self.partial_response_function_call)
+            msg["function_call"] = self._function_call_to_dict(self.partial_response_function_call)
 
         if "reasoning_content" not in msg:
             msg["reasoning_content"] = self.partial_response_reasoning_content
@@ -3980,7 +3904,7 @@ class Coder(metaclass=UsageMeta):
         if (
             not len(self.partial_response_content)
             and not len(self.partial_response_tool_calls)
-            and not len(self.partial_response_reasoning_content)
+            and not self.is_meaningful_reasoning(self.partial_response_reasoning_content)
         ):
             self.empty_response = True
             return
@@ -4009,8 +3933,9 @@ class Coder(metaclass=UsageMeta):
     async def show_send_output_stream(self, completion):
         received_content = False
         chunk_index = 0
-        content_detector = LoopDetector()
-        tool_detector = LoopDetector()
+        track_loops = self.edit_format in ("agent", "subagent")
+        content_detector = LoopDetector(self.repetition_penalties)
+        tool_detector = LoopDetector(self.repetition_penalties)
         loop_detected = False
 
         stream = coroutines.interruptible_async_generator(completion, self.interrupt_event)
@@ -4057,7 +3982,8 @@ class Coder(metaclass=UsageMeta):
                                             tool_call_chunk.function.arguments
                                         )
 
-                                        tool_detector.push(tool_call_chunk.function.arguments)
+                                        if track_loops:
+                                            tool_detector.push(tool_call_chunk.function.arguments)
 
                     except (AttributeError, IndexError):
                         # Handle cases where the response structure doesn't match expectations
@@ -4106,11 +4032,11 @@ class Coder(metaclass=UsageMeta):
                             and not self.ended_reasoning_content
                         ):
                             if not self.got_reasoning_content:
-                                text += f"<{REASONING_TAG}>\n\n"
-
+                                text += f"<{self.reasoning_tag_name}>\n\n"
                             text += reasoning_content
                             self.got_reasoning_content = True
-                            received_content = True
+                            if self.is_meaningful_reasoning(reasoning_content):
+                                received_content = True
 
                         self.token_profiler.on_token()
                         self.io.update_spinner_suffix(reasoning_content)
@@ -4122,13 +4048,16 @@ class Coder(metaclass=UsageMeta):
                 chunk._hidden_params["created_at"] = chunk_index
                 self.partial_response_chunks.append(chunk)
 
-                if text:
+                if text and track_loops:
                     content_detector.push(text)
 
                 if self.show_pretty():
-                    # Use simplified streaming - just call the method with full content
-                    content_to_show = self.live_incremental_response(False)
-                    self.stream_wrapper(content_to_show, final=False)
+                    if self.markdown_output_enabled():
+                        self.update_markdown_stream(final=False)
+                    else:
+                        # Use simplified streaming - just call the method with full content
+                        content_to_show = self.live_incremental_response(False)
+                        self.stream_wrapper(content_to_show, final=False)
                 elif text:
                     # Apply reasoning tag formatting for non-pretty output
                     if nested.getter(self.args, "show_thinking"):
@@ -4148,6 +4077,7 @@ class Coder(metaclass=UsageMeta):
         except LoopDetectedError as e:
             self._output_loop_detected = True
             self._output_loop_message = str(e)
+            self.repetition_penalties.record_loop(e.level)
             loop_detected = True
 
         if loop_detected:
@@ -4176,8 +4106,16 @@ class Coder(metaclass=UsageMeta):
             and not self.ended_reasoning_content
         ):
             self.partial_response_content += f"\n\n</{self.reasoning_tag_name}>\n\n"
-            content_to_show = self.live_incremental_response(False)
-            self.stream_wrapper(content_to_show, final=False)
+
+            if self.markdown_output_enabled():
+                self.update_markdown_stream(final=False)
+            else:
+                content_to_show = self.live_incremental_response(False)
+                self.stream_wrapper(content_to_show, final=False)
+
+        # The stream ran to completion without tripping the detector, so bleed the
+        # relaxations back toward the configured limits.
+        self.repetition_penalties.record_clean_turn()
 
         # The Part Doing the Heavy Lifting Now
         self.consolidate_chunks()
@@ -4186,7 +4124,14 @@ class Coder(metaclass=UsageMeta):
             self.io.tool_warning("Execution stopped by on message hook")
             return
 
-        if not received_content and len(self.partial_response_tool_calls) == 0:
+        # Treat the response as empty when nothing was received, or when the
+        # only thing received was reasoning made entirely of non-alphanumeric
+        # characters (e.g. moonshotai/kimi-k3 returning "!!!!").
+        if (
+            not received_content
+            and len(self.partial_response_tool_calls) == 0
+            and not self.is_meaningful_reasoning(self.partial_response_reasoning_content)
+        ):
             self.empty_response = True
             return
 
@@ -4317,7 +4262,7 @@ class Coder(metaclass=UsageMeta):
         if self._output_loop_detected:
             # A repeating output loop was caught while streaming; turn it into an
             # assistant message so the model can adjust and drop any tool calls.
-            marker = "\n\n[SYSTEM CANCEL: OUTPUT LOOP DETECTED]\n"
+            marker = f"\n\n{wrap_context('repetition_detected', LoopDetector.INTERJECTION)}\n"
             self.partial_response_content += marker
             self.partial_response_tool_calls = []
             self.partial_response_function_call = dict()
@@ -4471,6 +4416,37 @@ class Coder(metaclass=UsageMeta):
             self.io.reset_streaming_response()
             return show_resp
 
+    def markdown_output_enabled(self):
+        """Return True when assistant output should be rendered as markdown."""
+
+        if self.tui and self.tui():
+            return False
+
+        return bool(getattr(self.io, "render_markdown_enabled", False))
+
+    def update_markdown_stream(self, final):
+        """Render the accumulated response through the streaming markdown renderer."""
+
+        show_resp = self.render_incremental_response(final)
+
+        if nested.getter(self.args, "show_thinking"):
+            show_resp = replace_reasoning_tags(show_resp, self.reasoning_tag_name)
+
+        renderer = getattr(self, "_markdown_renderer", None)
+
+        if renderer is None:
+            if not show_resp.strip():
+                return
+
+            self.io.stop_spinner()
+            renderer = self.io.get_assistant_mdstream()
+            self._markdown_renderer = renderer
+
+        renderer.update(show_resp, final=final)
+
+        if final:
+            self._markdown_renderer = None
+
     def render_incremental_response(self, final):
         # Just return the current content - the streaming logic will handle incremental updates
         return self.get_multi_response_content_in_progress()
@@ -4523,7 +4499,7 @@ class Coder(metaclass=UsageMeta):
             completion_tokens = (
                 nested.getter(usage, ["completion_tokens", "output_tokens", "eval_count"], 0) or 0
             )
-            cache_hit_tokens = _first_usage_tokens(
+            cache_hit_tokens = self._first_usage_tokens(
                 usage,
                 [
                     "prompt_cache_hit_tokens",
@@ -4550,9 +4526,6 @@ class Coder(metaclass=UsageMeta):
             hit_rate = 0.0
         tokens_str = f"{format_tokens(prompt_tokens)} ◇ {hit_rate:.1f}%"
         tokens_report = f"{tokens_str} ↑ {format_tokens(completion_tokens)} ↓"
-        tokens_report = self.token_profiler.add_to_usage_report(
-            tokens_report, self.message_tokens_sent, self.message_tokens_received
-        )
 
         total_combined_tokens = (
             self.total_tokens_sent
@@ -4572,31 +4545,34 @@ class Coder(metaclass=UsageMeta):
             total_hit_rate = 0.0
 
         total_stats = f"{format_tokens(total_combined_tokens)} ◇ {total_hit_rate:.1f}% ↑↓"
-        if not active_model.info.get("input_cost_per_token"):
-            self.usage_report = tokens_report + " " + total_stats
-            return
+        cost_report = total_stats
 
-        try:
-            cost = litellm.completion_cost(completion_response=completion)
-        except Exception:
-            cost = 0
+        if active_model.info.get("input_cost_per_token"):
+            try:
+                cost = litellm.completion_cost(completion_response=completion)
+            except Exception:
+                cost = 0
 
-        if not cost:
-            cost = self.compute_costs_from_tokens(
-                prompt_tokens,
-                completion_tokens,
-                cache_write_tokens,
-                cache_hit_tokens,
-                model=active_model,
+            if not cost:
+                cost = self.compute_costs_from_tokens(
+                    prompt_tokens,
+                    completion_tokens,
+                    cache_write_tokens,
+                    cache_hit_tokens,
+                    model=active_model,
+                )
+
+            self.total_cost += cost
+            self.message_cost += cost
+            cost_report = (
+                f"${self.format_cost(self.message_cost)} • {total_stats}"
+                f" ${self.format_cost(self.total_cost)}"
             )
 
-        self.total_cost += cost
-        self.message_cost += cost
-        cost_report = (
-            f"${self.format_cost(self.message_cost)} • {total_stats}"
-            f" ${self.format_cost(self.total_cost)}"
-        )
         self.usage_report = tokens_report + " " + cost_report
+        self.usage_report = self.token_profiler.add_to_usage_report(
+            self.usage_report, self.message_tokens_sent, self.message_tokens_received
+        )
 
     def format_cost(self, value):
         if value == 0:
@@ -4649,7 +4625,7 @@ class Coder(metaclass=UsageMeta):
             completion_tokens = (
                 nested.getter(usage, ["completion_tokens", "output_tokens", "eval_count"], 0) or 0
             )
-            cache_hit_tokens = _first_usage_tokens(
+            cache_hit_tokens = self._first_usage_tokens(
                 usage,
                 [
                     "prompt_cache_hit_tokens",
@@ -4779,7 +4755,7 @@ class Coder(metaclass=UsageMeta):
         if self.tui and self.tui():
             self.tui().update_cost(self.usage_report.replace("\n", " "))
         else:
-            self.io.tool_output(self.usage_report)
+            self.io.tool_output(self.usage_report, type="usage-report")
             self.io.rule()
 
         self.message_cost = 0.0
@@ -4871,7 +4847,7 @@ class Coder(metaclass=UsageMeta):
             return
 
         if not Path(full_path).exists():
-            rel_path = os.path.relpath(full_path)
+            rel_path = safe_relpath(full_path)
             if not await self.io.confirm_ask(f"Create new file? ({rel_path})", subject=path):
                 self.io.tool_output(f"Skipping edits to {path}")
                 return
@@ -4924,7 +4900,7 @@ class Coder(metaclass=UsageMeta):
 
         tokens = 0
         for fname in self.abs_fnames:
-            if is_image_file(fname):
+            if is_media_file(fname):
                 continue
             content = self.io.read_text(fname)
             tokens += self.get_active_model().token_count(content)
@@ -5258,6 +5234,14 @@ class Coder(metaclass=UsageMeta):
             self.commands.cmd_running_event.set()  # Command finished
 
     async def handle_shell_commands(self, commands_str, group):
+        from cecli.helpers import mxc
+
+        try:
+            mxc.validate_mxc_config(self)
+        except mxc.MxcError as exc:
+            self.io.tool_error(f"MXC sandbox error: {exc}")
+            return
+
         commands = [
             cmd
             for cmd in command_parser.split_shell_commands(commands_str)
@@ -5287,20 +5271,29 @@ class Coder(metaclass=UsageMeta):
             if not command or command.startswith("#"):
                 continue
 
-            command = self.format_command_with_prefix(command)
+            display_command = command
+            try:
+                command = self.format_command_for_execution(command)
+            except mxc.MxcError as exc:
+                self.io.tool_error(f"MXC sandbox error: {exc}")
+                accumulated_output += f"Output from {command}\nMXC sandbox error: {exc}\n"
+                continue
 
             self.io.tool_output()
-            self.io.tool_output(f"Running {command}")
+            self.io.tool_output(f"Running {display_command}")
             # Add the command to input history
             # self.io.add_to_input_history(f"/run {command.strip()}")
-            exit_status, output = await run_cmd_async(
-                command,
-                self.interrupt_event,
-                cwd=self.root,
-            )
+            try:
+                exit_status, output = await run_cmd_async(
+                    command,
+                    self.interrupt_event,
+                    cwd=self.root,
+                )
+            finally:
+                mxc.cleanup_request_file(mxc.take_request_file(self))
 
             if output:
-                accumulated_output += f"Output from {command}\n{output}\n"
+                accumulated_output += f"Output from {display_command}\n{output}\n"
 
         self.io.tool_output(accumulated_output)
 
@@ -5341,37 +5334,65 @@ class Coder(metaclass=UsageMeta):
             # Append the command to the prefix with a space
             return f"{command_prefix} {command}"
 
+    def format_command_for_execution(self, command, interactive=False):
+        """Apply the command prefix and, when enabled, the MXC sandbox wrapper.
 
-def _tool_call_to_dict(tc):
-    """Normalize a tool call (dict or litellm-shaped object) to a wire-format dict."""
-    if isinstance(tc, dict):
+        Interactive commands bypass MXC because they need a real TTY and often
+        host access. Approval and display still use the unprefixed/unwrapped
+        command, so users approve the command they actually asked for.
+        """
+        from cecli.helpers import mxc
+
+        command = self.format_command_with_prefix(command)
+
+        return mxc.wrap_command(self, command, interactive=interactive)
+
+    @staticmethod
+    def is_meaningful_reasoning(text):
+        """Return True if reasoning text contains at least one alphanumeric character.
+
+        Some providers (e.g. moonshotai/kimi-k3) occasionally return completions
+        with empty ``content`` and a ``reasoning_content`` made entirely of
+        punctuation (e.g. ``"!!!!"``). Those responses are effectively empty, so
+        the empty-response detector only lets reasoning count as response
+        content when it holds at least one alphanumeric character.
+        """
+        return bool(text) and any(ch.isalnum() for ch in text)
+
+    @staticmethod
+    def _tool_call_to_dict(tc):
+        """Normalize a tool call (dict or litellm-shaped object) to a wire-format dict."""
+        if isinstance(tc, dict):
+            return tc
+
+        if hasattr(tc, "to_dict"):
+            return tc.to_dict()
+
         return tc
 
-    if hasattr(tc, "to_dict"):
-        return tc.to_dict()
+    @staticmethod
+    def _function_call_to_dict(function_call):
+        """Normalize a function call (dict or litellm-shaped Function) to a dict."""
+        if isinstance(function_call, dict):
+            return function_call
 
-    return tc
+        if hasattr(function_call, "to_dict"):
+            return function_call.to_dict()
 
-
-def _function_call_to_dict(function_call):
-    """Normalize a function call (dict or litellm-shaped Function) to a dict."""
-    if isinstance(function_call, dict):
         return function_call
-    if hasattr(function_call, "to_dict"):
-        return function_call.to_dict()
-    return function_call
 
+    @staticmethod
+    def _first_usage_tokens(usage: object, paths: list[str], default: int = 0) -> int:
+        """Return the first non-None token count among ``paths``.
 
-def _first_usage_tokens(usage: object, paths: list[str], default: int = 0) -> int:
-    """Return the first non-None token count among ``paths``.
+        ``nested.getter`` stops at the first attribute that exists even when its value
+        is None. Anthropic/copilot ``Usage`` always declares ``prompt_cache_hit_tokens``
+        (None) and populates ``cache_read_input_tokens``, so looking only at the first
+        field would report zero cache hits despite the server serving the cached prefix.
+        """
+        for path in paths:
+            value = nested.getter(usage, path, None)
+            if value is not None:
+                return value
 
-    ``nested.getter`` stops at the first attribute that exists even when its value
-    is None. Anthropic/copilot ``Usage`` always declares ``prompt_cache_hit_tokens``
-    (None) and populates ``cache_read_input_tokens``, so looking only at the first
-    field would report zero cache hits despite the server serving the cached prefix.
-    """
-    for path in paths:
-        value = nested.getter(usage, path, None)
-        if value is not None:
-            return value
-    return default
+        return default

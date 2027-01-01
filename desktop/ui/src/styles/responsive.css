@@ -1,0 +1,118 @@
+/* -------------------------------------------------------------- responsive */
+
+@media (max-width: 900px) {
+  .topbar {
+    padding: 14px 16px 4px;
+  }
+
+  .transcript {
+    padding: 0 16px
+      calc(var(--chat-dock-height, 132px) + var(--transcript-dock-height, 36px) + 16px);
+  }
+
+  .empty-hero {
+    flex-direction: column;
+    padding: 0 16px 10px;
+  }
+
+  .composer-dock {
+    padding: 0 16px 12px;
+  }
+}
+
+@media (max-width: 720px) {
+
+  .transcript {
+    padding: 0 12px
+      calc(var(--chat-dock-height, 132px) + var(--transcript-dock-height, 36px) + 12px);
+  }
+
+  .permission-region {
+    padding: 0 12px 10px;
+  }
+
+  .composer-dock {
+    padding: 0 12px 10px;
+  }
+
+  .msg--user .bubble {
+    max-width: 86%;
+  }
+
+  .empty-state {
+    margin-top: 8vh;
+  }
+
+  .jump-pill {
+    bottom: 118px;
+  }
+
+}
+
+@media (max-width: 560px) {
+  .examples {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .example {
+    justify-content: center;
+  }
+
+  .strip-config {
+    width: 100%;
+  }
+
+  .strip-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .usage {
+    margin-right: auto;
+  }
+
+  .logs-body {
+    position: fixed;
+    right: 12px;
+    bottom: 96px;
+    left: 12px;
+    width: auto;
+  }
+
+  .hint {
+    display: none;
+  }
+
+  .composer-meta {
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 420px) {
+  .brand-name {
+    font-size: 15px;
+  }
+
+  .picker-select {
+    max-width: 150px;
+  }
+
+  .composer-box {
+    border-radius: 20px;
+    padding: 8px 10px;
+  }
+
+  .cecli-logo {
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 940px) {
+  .workspace-shell[data-fullscreen-pane='browser'] .session-sidebar,
+  .workspace-shell[data-fullscreen-pane='cli'] .session-sidebar,
+  .workspace-shell[data-fullscreen-pane='browser'] .chat-panel,
+  .workspace-shell[data-fullscreen-pane='cli'] .chat-panel {
+    display: none;
+  }
+}

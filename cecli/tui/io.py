@@ -345,6 +345,8 @@ class TextualInputOutput(InputOutput):
             update_last_text: Whether to update last_spinner_text
             coder_uuid: Optional uuid string to include in the message
         """
+        if not self.spinner_active:
+            return
         coder_uuid = kwargs.get("coder_uuid", None)
         # Call parent to maintain state
         super().start_spinner(text, update_last_text)
@@ -377,6 +379,8 @@ class TextualInputOutput(InputOutput):
             text: New spinner text
             coder_uuid: Optional uuid string to include in the message
         """
+        if not self.spinner_active:
+            return
         coder_uuid = kwargs.get("coder_uuid", None)
         # Call parent
         super().update_spinner(text)
@@ -399,6 +403,8 @@ class TextualInputOutput(InputOutput):
             text: New spinner suffix text
             coder_uuid: Optional uuid string to include in the message
         """
+        if not self.spinner_active:
+            return
         coder_uuid = kwargs.get("coder_uuid", None)
         # Call parent
         super().update_spinner_suffix(text)
@@ -419,6 +425,8 @@ class TextualInputOutput(InputOutput):
         coder_uuid = kwargs.get("coder_uuid", None)
         # Call parent
         super().stop_spinner()
+        if not self.spinner_active:
+            return
 
         # Send to TUI
         self.output_queue.put({"type": "spinner", "action": "stop", "coder_uuid": coder_uuid})
@@ -492,6 +500,11 @@ class TextualInputOutput(InputOutput):
                 if not self.file_watcher.is_running:
                     self.file_watcher.start()
 
+                # Handle files the catch-up scan found before waiting for input
+                if self.file_watcher.changed_files:
+                    cmd = self.file_watcher.process_changes()
+                    return cmd
+
                 # Check if we were interrupted by a file change
                 if self.interrupted:
                     cmd = self.file_watcher.process_changes()
@@ -542,6 +555,7 @@ class TextualInputOutput(InputOutput):
         allow_tweak=False,
         acknowledge=False,
         coder_uuid=None,
+        approvals=None,
     ):
         """Override confirm_ask to show modal instead of inline prompt.
 
@@ -587,7 +601,14 @@ class TextualInputOutput(InputOutput):
                 question += f" [{default}]: "
 
             # Handle self.yes parameter (auto-yes for non-explicit confirmations)
-            if self.yes is True and not explicit_yes_required:
+            approvals = approvals if approvals is not None else getattr(self, "approvals", None)
+
+            if approvals is not None:
+                auto_yes = approvals.auto_confirm(explicit=explicit_yes_required)
+            else:
+                auto_yes = self.yes is True and not explicit_yes_required
+
+            if auto_yes:
                 res = "y"
                 # Log the auto-response
                 hist = f"{question.strip()} {res}"
@@ -598,6 +619,10 @@ class TextualInputOutput(InputOutput):
             elif group and group.preference:
                 res = group.preference
                 self.user_input(f"{question} - {res}", log_only=False)
+                is_yes = res == "all"
+                if group_response:
+                    self.group_responses[group_response] = is_yes
+                return is_yes
             else:
                 # Ring the bell to notify user
                 self.notify_user_input_required()

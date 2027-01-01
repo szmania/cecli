@@ -16,7 +16,9 @@ class Tool(BaseTool):
         "type": "function",
         "function": {
             "name": "UpdateTodoList",
-            "description": "Update the todo list with new items or modify existing ones.",
+            "description": (
+                "Plan and track phased multi-step work; mark completed and current tasks."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -25,29 +27,20 @@ class Tool(BaseTool):
                         "items": {
                             "type": "object",
                             "properties": {
-                                "task": {"type": "string", "description": "The task description."},
-                                "done": {
-                                    "type": "boolean",
-                                    "description": "Whether the task is completed.",
-                                },
+                                "task": {"type": "string"},
+                                "done": {"type": "boolean", "description": "Task completed."},
                                 "current": {
                                     "type": "boolean",
-                                    "description": (
-                                        "Whether this is the current task being worked on. Current"
-                                        " tasks are marked with '→' in the todo list."
-                                    ),
+                                    "description": "Mark active task ('→').",
                                 },
                             },
                             "required": ["task", "done"],
                         },
-                        "description": "Array of task items to update the todo list with.",
                     },
                     "append": {
                         "type": "boolean",
-                        "description": (
-                            "Whether to append to existing content instead of replacing it."
-                            " Defaults to False."
-                        ),
+                        "default": False,
+                        "description": "Append instead of replacing.",
                     },
                 },
                 "required": ["tasks"],

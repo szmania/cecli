@@ -20,25 +20,20 @@ class Tool(BaseTool):
         "function": {
             "name": "Broadcast",
             "description": (
-                "Broadcast a message to one or more sub-agent instances. Sends the message to the "
-                "specified target sub-agents, or to every active sub-agent when empty/omitted. "
-                "The message is queued into the target's context if it is actively generating, "
-                "and delivered immediately if the target is idle, waking them."
+                "Send a message to sub-agents "
+                "(queued if generating; delivered immediately & wakes if idle). "
+                "Useful for collaboration and coordination."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "message": {
-                        "type": "string",
-                        "description": "The message to broadcast to the target sub-agent(s).",
-                    },
+                    "message": {"type": "string"},
                     "targets": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Optional array of sub-agent IDs (UUIDs, UUID prefixes, or "
-                            "agent names) to send the message to, or 'primary' for the primary agent. "
-                            "Set as an empty string to broadcast to all active sub-agents."
+                            "UUIDs, prefixes, names, or 'primary'. "
+                            "Omit/empty for all active sub-agents."
                         ),
                     },
                 },
@@ -142,18 +137,22 @@ class Tool(BaseTool):
     def _collect_targets(cls, service, targets, originator_uuid):
         """Return ``(target_infos, errors)`` for the broadcast.
 
-        When ``targets`` is empty, returns every active sub-agent except the
-        originator. When ``targets`` is provided, each entry is resolved by
-        UUID, UUID prefix, or agent name (including ``primary`` for the primary
-        agent); unknown IDs produce an error.
+        When ``targets`` is empty, returns every active sub-agent visible to
+        the originator. When ``targets`` is provided, each entry is resolved by
+        UUID, UUID prefix, or agent name (including ``primary`` when visible);
+        unknown or invisible IDs produce an error.
         """
         from cecli.helpers.agents.service import SubAgentInfo, SubAgentStatus
+        from cecli.helpers.agents.tree import AgentTree
+
+        visible_uuids = AgentTree.get_visible_uuids(originator_uuid)
 
         if not targets:
             infos = [
                 info
                 for info in service.sub_agents.values()
                 if str(info.coder.uuid) != originator_uuid
+                and str(info.coder.uuid) in visible_uuids
                 and info.status not in (SubAgentStatus.ERROR,)
             ]
             return infos, []
@@ -161,7 +160,7 @@ class Tool(BaseTool):
         infos = []
         errors = []
         for target in targets:
-            info = cls._resolve_target(service, target)
+            info = cls._resolve_target(service, target, visible_uuids)
             if info is None:
                 errors.append(f"Unknown sub-agent target '{target}'.")
                 continue
@@ -172,31 +171,42 @@ class Tool(BaseTool):
         return infos, errors
 
     @staticmethod
-    def _resolve_target(service, target):
+    def _resolve_target(service, target, visible_uuids=None):
         """Resolve a target sub-agent by UUID, UUID prefix, or agent name.
 
         The primary agent is also resolvable by its name (``primary``) or UUID
-        so sub-agents can broadcast a message back to their parent.
+        so sub-agents can broadcast a message back to their parent. When
+        *visible_uuids* is provided, candidates outside that set are ignored.
         """
         target = str(target).strip()
         if not target:
             return None
 
+        def _visible(candidate):
+            if visible_uuids is None:
+                return True
+            return str(candidate.coder.uuid) in visible_uuids
+
         info = service.sub_agents.get(target)
-        if info is not None:
+        if info is not None and _visible(info):
             return info
 
         for uuid, candidate in service.sub_agents.items():
-            if uuid.startswith(target):
+            if uuid.startswith(target) and _visible(candidate):
                 return candidate
 
         for candidate in service.sub_agents.values():
-            if candidate.name == target:
+            if candidate.name == target and _visible(candidate):
                 return candidate
 
         primary_coder = service.coder
         primary_uuid = str(getattr(primary_coder, "uuid", ""))
-        if primary_coder is not None and (target == "primary" or target == primary_uuid):
+        primary_visible = visible_uuids is None or primary_uuid in visible_uuids
+        if (
+            primary_coder is not None
+            and primary_visible
+            and (target == "primary" or target == primary_uuid)
+        ):
             return primary_coder
 
         return None
@@ -220,17 +230,27 @@ class Tool(BaseTool):
         Returns a short mode string describing how the message was delivered.
         """
         from cecli.helpers.agents.service import SubAgentInfo
-        from cecli.helpers.conversation import ConversationService, MessageTag
+        from cecli.helpers.conversation import (
+            ConversationService,
+            MessageTag,
+            wrap_context,
+        )
         from cecli.helpers.coroutines import is_active
 
         sender_name = agent_service.get_agent_name(sender_coder) or "primary"
         sender_uuid = str(sender_coder.uuid)
-        message = (
-            f"<context name='message' from='{sender_name} ({sender_uuid})'>\n"
-            f"{message}\n\n"
-            "[Respond with the `Broadcast` tool to relay information "
-            "back to other agents as needed]\n"
-            "</context>"
+        target_uuid = info.coder.uuid if isinstance(info, SubAgentInfo) else info.uuid
+        sender_coder.io.subagent_event(
+            str(target_uuid), "message", sender_uuid=sender_uuid, text=message
+        )
+        message = wrap_context(
+            "message",
+            (
+                f"{message}\n\n"
+                "[Respond with the `Broadcast` tool to relay information "
+                "back to other agents as needed]"
+            ),
+            from_source=f"{sender_name} ({sender_uuid})",
         )
 
         if not isinstance(info, SubAgentInfo):

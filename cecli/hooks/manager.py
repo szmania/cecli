@@ -89,6 +89,12 @@ class HookManager:
             # Sort hooks by priority (lower = higher priority)
             self._hooks_by_type[hook.type.value].sort(key=lambda h: h.priority)
 
+    def resort_hooks(self, hook_type: str) -> None:
+        """Re-sort registered hooks of *hook_type* by priority."""
+        with self._lock:
+            if hook_type in self._hooks_by_type:
+                self._hooks_by_type[hook_type].sort(key=lambda h: h.priority)
+
     def get_hooks(self, hook_type: str) -> List[BaseHook]:
         """Return hooks of specific type, sorted by priority.
 
@@ -177,6 +183,9 @@ class HookManager:
             if not hook.enabled:
                 continue
 
+            if not hook.matches(coder, metadata):
+                continue
+
             try:
                 result = await hook.execute(coder, metadata)
 
@@ -194,9 +203,11 @@ class HookManager:
                             print(f"[Hook {hook.name}] Failed with exit code {result}")
                             all_succeeded = False
                     elif not result:
-                        # Other falsy value indicates failure
                         print(f"[Hook {hook.name}] Returned falsy value: {result}")
                         all_succeeded = False
+                elif result is False:
+                    print(f"[Hook {hook.name}] Returned False")
+                    all_succeeded = False
 
             except Exception as e:
                 print(f"[Hook {hook.name}] Error during execution: {e}")

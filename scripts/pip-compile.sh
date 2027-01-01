@@ -20,6 +20,7 @@ uv pip compile \
 uv pip compile \
     $VERBOSITY \
     --no-strip-extras \
+    --universal \
     --constraint=requirements/common-constraints.txt \
     --output-file=tmp.requirements.txt \
     requirements/requirements.in \
@@ -30,7 +31,7 @@ grep -v ^tree-sitter= tmp.requirements.txt \
     > requirements.txt
 
 # Compile additional requirements files
-SUFFIXES=(dev help playwright)
+SUFFIXES=(dev help)
 
 for SUFFIX in "${SUFFIXES[@]}"; do
     uv pip compile \

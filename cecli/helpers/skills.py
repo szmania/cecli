@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from cecli.helpers.conversation.wrapper import wrap_context
+
 # Global state store for sticky include/exclude lists, keyed by coder.uuid
 # This ensures skill state survives SkillsManager re-creation within the same coder session
 _skill_state_store: Dict[str, Dict[str, Any]] = {}
@@ -347,7 +349,7 @@ class SkillsManager:
             description=description,
             path=skill_md_path.parent,
             license=frontmatter.get("license"),
-            allowed_tools=frontmatter.get("allowed-tools", []),
+            allowed_tools=_normalize_allowed_tools(frontmatter.get("allowed-tools")),
             metadata=frontmatter.get("metadata", {}),
         )
 
@@ -948,7 +950,7 @@ class SkillsManager:
             if not self._loaded_skills:
                 return None
 
-            result = '<context name="loaded_skills" from="agent">\n'
+            result = ""
             result += "## Loaded Skills Content\n\n"
             result += f"Found {len(self._loaded_skills)} skill(s) in configured directories:\n\n"
 
@@ -1007,8 +1009,7 @@ class SkillsManager:
 
                 result += "---\n\n"
 
-            result += "</context>"
-            return result
+            return wrap_context("loaded_skills", result)
         except Exception:
             # We can't use io.tool_error here since we don't have access to io
             # The caller should handle the exception
@@ -1017,7 +1018,7 @@ class SkillsManager:
     def format_active_skill_message(self, skill_content: SkillContent) -> str:
         """Format a single skill's content as a context block message."""
         metadata = skill_content.metadata
-        result = '<context name="active_skill" from="agent">\n'
+        result = ""
         result += f"### Skill: {metadata.name}\n\n"
         result += f"**Description**: {metadata.description}\n\n"
 
@@ -1058,8 +1059,7 @@ class SkillsManager:
                 result += f"- **{eval_name}**: `{eval_path}`\n"
             result += "\n"
 
-        result += "</context>"
-        return result
+        return wrap_context("active_skill", result)
 
     def get_skills_context(self) -> Optional[str]:
         """
@@ -1074,7 +1074,7 @@ class SkillsManager:
             if not summaries:
                 return None
 
-            result = '<context name="skills" from="agent">\n'
+            result = ""
             result += "## Available Skills\n\n"
             result += f"Found {len(summaries)} skill(s) in configured directories:\n\n"
 
@@ -1086,9 +1086,63 @@ class SkillsManager:
                 "Use the `LoadSkill` tool with the skill name if "
                 "the skill is relevant to the current task."
             )
-            result += "</context>"
-            return result
+            return wrap_context("skills", result)
         except Exception:
             # We can't use io.tool_error here since we don't have access to io
             # The caller should handle the exception
             raise
+
+
+def _normalize_allowed_tools(value: Any) -> List[str]:
+    """Normalize an ``allowed-tools`` frontmatter value into a list of strings.
+
+    YAML permits ``allowed-tools`` to be either a sequence or a single scalar;
+    the latter is split on top-level commas so that constructs such as
+    ``Bash(git commit -m "a, b"), Read`` are not broken apart. Missing values
+    become an empty list. Raises ``ValueError`` for unsupported types.
+    """
+    if value is None:
+        return []
+
+    if isinstance(value, str):
+        return _split_top_level_commas(value)
+
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(
+            "'allowed-tools' must be a string or a list of strings, " f"got {type(value).__name__}"
+        )
+
+    tools: List[str] = []
+
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(f"'allowed-tools' entries must be strings, got {type(item).__name__}")
+
+        tool = item.strip()
+        if tool:
+            tools.append(tool)
+
+    return tools
+
+
+def _split_top_level_commas(value: str) -> List[str]:
+    """Split ``value`` on commas that are not nested inside parentheses."""
+    parts: List[str] = []
+    current: List[str] = []
+    depth = 0
+
+    for char in value:
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth > 0:
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+
+        current.append(char)
+
+    parts.append("".join(current))
+
+    return [part.strip() for part in parts if part.strip()]

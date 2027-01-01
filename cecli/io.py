@@ -25,12 +25,9 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.lexers import PygmentsLexer
 from prompt_toolkit.output.vt100 import is_dumb_terminal
 from prompt_toolkit.shortcuts import CompleteStyle, PromptSession
 from prompt_toolkit.styles import Style
-from pygments.lexers import MarkdownLexer, guess_lexer_for_filename
-from pygments.token import Token
 from rich.color import ColorParseError
 from rich.columns import Columns
 from rich.console import Console
@@ -49,7 +46,7 @@ from cecli.signals import ReloadProgramSignal, SwitchCoderSignal
 from .dump import dump  # noqa: F401
 from .editor import pipe_editor
 from .interruptible_input import InterruptibleInput
-from .utils import is_image_file, run_fzf
+from .utils import is_media_file, run_fzf
 from .waiting import Spinner
 
 # Constants
@@ -198,6 +195,9 @@ class AutoCompleter(Completer):
             # Only process a subset of files to maintain responsiveness
             process_fnames = process_fnames[:50]
 
+        from pygments.lexers import guess_lexer_for_filename
+        from pygments.token import Token
+
         for fname in process_fnames:
             try:
                 with safe_open(fname, "r") as f:
@@ -224,8 +224,10 @@ class AutoCompleter(Completer):
             # Compare with command names without leading '/'
             candidates = [cmd for cmd in self.command_names if cmd[1:].startswith(partial)]
             for candidate in sorted(candidates):
-                # Add back the leading '/' for the completion
-                yield Completion(candidate, start_position=-len(words[-1]))
+                # Advance to the subcommand section, but never emit two
+                # spaces in a row when the user already typed one.
+                suffix = " " if self.commands.has_subcommands(candidate) else ""
+                yield Completion(candidate.rstrip() + suffix, start_position=-len(words[-1]))
             return
 
         # Handle command followed by space: trigger auto-completion with empty partial
@@ -249,7 +251,9 @@ class AutoCompleter(Completer):
             cmd_text = text
 
         # Pass the text (without trailing space if present) to matching_commands
-        matches, matched_cmd, _ = self.commands.matching_commands(cmd_text.rstrip())
+        matches, matched_cmd, _ = self.commands.matching_commands(
+            cmd_text.rstrip(), include_aliases=True
+        )
         if not matches:
             return
 
@@ -265,7 +269,17 @@ class AutoCompleter(Completer):
             yield from raw_completer(document, complete_event)
             return
 
-        candidates = self.commands.get_completions(cmd, partial)
+        if self.commands.uses_full_args_completion(cmd):
+            nested_text = text[len(words[0]) :].lstrip()
+            candidates = self.commands.get_completions(cmd, nested_text)
+            # The substring filter and start_position below operate on the last
+            # word; an empty/trailing-space nested text means "no partial yet".
+            if not nested_text or nested_text[-1].isspace():
+                partial = ""
+            else:
+                partial = nested_text.split()[-1].lower()
+        else:
+            candidates = self.commands.get_completions(cmd, partial)
 
         if candidates is None:
             return
@@ -351,7 +365,7 @@ class InputOutput:
         tool_output_color=None,
         tool_error_color="red",
         tool_warning_color="#ffd700",
-        assistant_output_color="blue",
+        assistant_output_color=None,
         completion_menu_color=None,
         completion_menu_bg_color=None,
         completion_menu_current_color=None,
@@ -370,9 +384,11 @@ class InputOutput:
         notification_bell=False,
         verbose=False,
         show_spinner=True,
+        render_markdown=False,
     ):
         self.console = Console()
         self.pretty = pretty
+        self.render_markdown_enabled = render_markdown
         if chat_history_file is not None:
             self.chat_history_file = Path(chat_history_file)
         else:
@@ -460,6 +476,7 @@ class InputOutput:
             self.pretty = False
 
         self.yes = yes
+        self.approvals = None
         self.group_responses = dict()
 
         self.input_history_file = input_history_file
@@ -521,6 +538,9 @@ class InputOutput:
                 # A simple ascii spinner
                 self.spinner_frames = SPINNERS["line"]["frames"]
 
+            from prompt_toolkit.lexers import PygmentsLexer
+            from pygments.lexers import MarkdownLexer
+
             # Initialize PromptSession only if we have a capable terminal
             session_kwargs = {
                 "input": self.input,
@@ -571,7 +591,7 @@ class InputOutput:
         """Start the spinner."""
         self.stop_spinner()
 
-        if not self.spinner_active:
+        if not self.spinner_active or self.linear:
             return
 
         if self.prompt_session:
@@ -706,7 +726,7 @@ class InputOutput:
             return
 
     def read_text(self, filename, silent=False):
-        if is_image_file(filename):
+        if is_media_file(filename):
             return self.read_image(filename)
 
         try:
@@ -762,6 +782,13 @@ class InputOutput:
         newline = self.newline
         if self.line_endings == "preserve":
             newline = self._detect_newline(filename) or self.newline
+
+        # Content that already carries CRLF must not be translated again,
+        # which would double the carriage returns on Windows.
+        # ``None`` is the platform default, which is CRLF on Windows, so it
+        # must be handled alongside an explicit CRLF target.
+        if newline in (None, "\r\n") and "\r\n" in content:
+            newline = ""
 
         delay = initial_delay
         for attempt in range(max_retries):
@@ -905,7 +932,18 @@ class InputOutput:
 
         @kb.add("c-space")
         def _(event):
-            "Ignore Ctrl when pressing space bar"
+            """Ignore Ctrl when pressing space bar"""
+            event.current_buffer.insert_text(" ")
+
+        @kb.add(" ")
+        def _(event):
+            """Insert one space, but not a second at a subcommand boundary."""
+            text = event.current_buffer.text
+            check_boundary = getattr(commands, "at_subcommand_boundary", None)
+            if text.endswith(" ") and check_boundary and check_boundary(text):
+                event.current_buffer.start_completion(select_first=False)
+                return
+
             event.current_buffer.insert_text(" ")
 
         @kb.add("c-up")
@@ -988,6 +1026,12 @@ class InputOutput:
                 if not multiline_input:
                     if self.file_watcher:
                         self.file_watcher.start()
+
+                        # The catch-up scan may have found files changed while the
+                        # watcher was stopped; handle them before prompting.
+                        if self.file_watcher.changed_files:
+                            return self.file_watcher.process_changes()
+
                     if self.clipboard_watcher:
                         self.clipboard_watcher.start()
 
@@ -1201,6 +1245,10 @@ class InputOutput:
         ):
             return
 
+        self.log_user_input(inp)
+
+    def log_user_input(self, inp):
+        """Append one prompt to the chat history without confirmation gating."""
         prefix = "####"
         if inp:
             hist = inp.splitlines()
@@ -1211,7 +1259,7 @@ class InputOutput:
 
         hist = f"""
 {prefix} {hist}"""
-        self.append_chat_history(hist, linebreak=True)
+        self._write_chat_history(hist, linebreak=True)
 
     # OUTPUT
 
@@ -1338,7 +1386,17 @@ class InputOutput:
                 else:
                     self.tool_output(subject, bold=True)
 
-            if self.yes is True and not explicit_yes_required:
+            approvals = kwargs.get("approvals")
+
+            if approvals is None:
+                approvals = getattr(self, "approvals", None)
+
+            if approvals is not None:
+                auto_yes = approvals.auto_confirm(explicit=explicit_yes_required)
+            else:
+                auto_yes = self.yes is True and not explicit_yes_required
+
+            if auto_yes:
                 res = "y"
             elif group_response and group_response in self.group_responses:
                 return self.group_responses[group_response]
@@ -1383,7 +1441,7 @@ class InputOutput:
                     good = any(valid_response.startswith(res) for valid_response in valid_responses)
 
                     if good:
-                        if not acknowledge:
+                        if not acknowledge and not self.linear:
                             self.set_confirmation_acknowledgement()
                         self.start_spinner(self.last_spinner_text)
                         break
@@ -1563,6 +1621,47 @@ class InputOutput:
 
         self.stream_print(*messages, style=style, **kwargs)
 
+    def emit(self, event, **kwargs):
+        """Structured GUI event, for front ends that render richer state than text.
+
+        ``event`` is an ACP-style ``session/update`` payload (see
+        ``cecli.helpers.server.acp.events``). Terminal output already renders
+        the same information as text, so this is a no-op here; the ACP adapter
+        forwards events to its client.
+        """
+        pass
+
+    def focus_agent(self, agent_uuid, **kwargs):
+        """Switch the foreground transcript to this agent, for GUI front ends.
+
+        Terminal UIs switch their own container directly, so this is a no-op
+        here; the ACP adapter overrides it.
+        """
+        pass
+
+    def tool_call_event(self, tool_call_id, status, **kwargs):
+        """Structured tool call progress, for front ends that render tool calls natively.
+
+        ``status`` is "pending" when a call is announced (with ``name`` and
+        ``arguments``), "in_progress" when it starts running, and "completed"
+        once its ``result`` is known. Terminal output already shows tool panels,
+        so this is a no-op here; the ACP adapter overrides it.
+        """
+        pass
+
+    def subagent_event(self, agent_uuid, event, **kwargs):
+        """Sub-agent lifecycle, for front ends that show each sub-agent separately.
+
+        ``event`` is "created" (with ``parent_uuid``, ``name``, ``description``
+        and ``root``), "running" when the sub-agent starts working, "idle" when
+        it stops (with ``stop_reason``: "end_turn", "cancelled" or "error", and
+        ``error``), "message" when an agent sends it a message (with
+        ``sender_uuid`` and ``text``), and "removed" once it is reaped. Output
+        already carries each agent's ``coder_uuid``, so this is a no-op here;
+        the ACP adapter overrides it.
+        """
+        pass
+
     def escape(self, text):
         """Formats valid Rich tags and prints invalid ones as literal text using a single regex pass."""
 
@@ -1616,6 +1715,16 @@ class InputOutput:
         if pretty is None:
             pretty = self.pretty
 
+        if pretty and self.render_markdown_enabled:
+            from cecli.mdstream import NoInsetMarkdown
+
+            mdargs = dict(code_theme=self.code_theme)
+            if self.assistant_output_color:
+                mdargs["style"] = self.assistant_output_color
+
+            self.stream_print(NoInsetMarkdown(message or "(empty response)", **mdargs), **kwargs)
+            return
+
         show_resp = Text(message or "(empty response)")
 
         self.stream_print(show_resp, **kwargs)
@@ -1623,9 +1732,20 @@ class InputOutput:
     def render_markdown(self, text):
         output = StringIO()
         console = Console(file=output, force_terminal=True, color_system="truecolor")
-        md = Markdown(text, style=self.assistant_output_color, code_theme=self.code_theme)
+        md = Markdown(text, style=self.assistant_output_color or "none", code_theme=self.code_theme)
         console.print(md)
         return output.getvalue()
+
+    def get_assistant_mdstream(self):
+        """Return a streaming markdown renderer for assistant output."""
+
+        from cecli.mdstream import MarkdownStream
+
+        mdargs = dict(code_theme=self.code_theme)
+        if self.assistant_output_color:
+            mdargs["style"] = self.assistant_output_color
+
+        return MarkdownStream(mdargs=mdargs)
 
     def stream_output(self, text, final=False, **kwargs):
         """
@@ -1852,13 +1972,18 @@ class InputOutput:
                 except Exception as e:
                     self.tool_warning(f"Failed to run bell command: {e}")
 
-    def notify_user_input_required(self):
+    def notify_user_input_required(self, **kwargs):
         """Send a notification that user input is required."""
+        if kwargs.get("is_workflow", False):
+            return
         if self.notifications or self.notification_bell or self.custom_notification_command:
             self._send_notification()
 
-    def ring_bell(self):
-        """Ring the terminal bell if needed and clear the flag"""
+    def ring_bell(self, **kwargs):
+        """Ring the terminal bell if needed and clear the flag."""
+        if kwargs.get("is_workflow", False):
+            self.bell_on_next_input = False
+            return
         if self.bell_on_next_input:
             if self.notifications or self.notification_bell or self.custom_notification_command:
                 self._send_notification()
@@ -1883,6 +2008,9 @@ class InputOutput:
         ):
             return
 
+        self._write_chat_history(text, linebreak=linebreak, blockquote=blockquote, strip=strip)
+
+    def _write_chat_history(self, text, linebreak=False, blockquote=False, strip=True):
         if blockquote:
             if strip:
                 text = text.strip()

@@ -65,8 +65,16 @@
           "path": "/config/api/"
         },
         {
+          "title": "Browser",
+          "path": "/config/browser/"
+        },
+        {
           "title": "Custom Commands",
           "path": "/config/custom-commands/"
+        },
+        {
+          "title": "Creator Mode",
+          "path": "/config/creator/"
         },
         {
           "title": "Custom System Prompts",
@@ -109,6 +117,10 @@
           "path": "/config/retries/"
         },
         {
+          "title": "Scheduler",
+          "path": "/config/scheduler/"
+        },
+        {
           "title": "Security Configuration",
           "path": "/config/security/"
         },
@@ -121,8 +133,16 @@
           "path": "/config/subagents/"
         },
         {
+          "title": "Decisions",
+          "path": "/config/decisions/"
+        },
+        {
           "title": "TUI",
           "path": "/config/tui/"
+        },
+        {
+          "title": "Workflows",
+          "path": "/config/workflows/"
         },
         {
           "title": "Workspaces",
@@ -245,6 +265,10 @@
         {
           "title": "Copy/Paste Mode",
           "path": "/usage/copypaste/"
+        },
+        {
+          "title": "App Harness",
+          "path": "/usage/app-harness/"
         },
         {
           "title": "Voice Mode",

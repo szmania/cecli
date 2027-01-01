@@ -46,9 +46,9 @@ This loop continues automatically until the `Yield` tool is called, or the maxim
 
 Agent Mode uses a centralized local tool registry. The standard tools include:
 
-- **Discovery and inspection**: `ExploreCode`, `Ls`, `Grep`, `ReadFile`, and `Thinking`
-- **Context and editing**: `ResourceManager`, `EditFile`, `UndoChange`, and `UpdateTodoList`
-- **Execution and orchestration**: `Command` and `Orchestrate`
+- **Discovery and inspection**: `ExploreCode`, `Grep`, and `ReadFile`
+- **Context and editing**: `ManageResources`, `WriteFile`, `UndoChange`, and `UpdateTodoList`
+- **Execution and orchestration**: `Shell` and `Script`
 - **Sub-agent coordination**: `Delegate` and `Yield`
 - **Optional memory tools**: `SearchFacts` and `ReplaceFacts`
 
@@ -73,7 +73,7 @@ Agent Mode includes some useful context management features:
 
 - **Undo capability**: `UndoChange` tool for immediate recovery from mistakes
 - **Dry run support**: Tools can be tested with `dry_run=True`
-- **Virtual content IDs**: `ReadFile` returns virtual line identifiers that `EditFile` uses to target complete logical blocks safely
+- **Virtual content IDs**: `ReadFile` returns virtual line identifiers that `WriteFile` uses to target complete logical blocks safely
 - **Tool usage monitoring**: Prevents infinite loops by tracking repetitive patterns
 
 ### Workflow Process
@@ -93,7 +93,7 @@ Tool Call: Grep
 Arguments: {"searches": [{"pattern": "function_name", "directory": "."}]}
 ```
 
-`ExploreCode` uses a codebase index when available. `ReadFile` returns content with virtual identifiers for precise follow-up edits. Files discovered through agent tools can be added as read-only context by using `ResourceManager` to change context membership.
+`ExploreCode` uses a codebase index when available. `ReadFile` returns content with virtual identifiers for precise follow-up edits. Files discovered through agent tools can be added as read-only context by using `ManageResources` to change context membership.
 
 #### 2. Planning Phase
 
@@ -106,25 +106,25 @@ Arguments: {"content": "## Task: Add new feature\n- [ ] Analyze existing code\n-
 
 #### 3. Execution Phase
 
-Files are added to context and made editable with `ResourceManager`, then modifications are applied with `EditFile`:
+Files are added to context and made editable with `ManageResources`, then modifications are applied with `WriteFile`:
 
 ```text
-Tool Call: ResourceManager
+Tool Call: ManageResources
 Arguments: {"add": ["main.py"]}
 
-Tool Call: EditFile
+Tool Call: WriteFile
 Arguments: {"edits": [{"file_path": "main.py", "operation": "replace", "start_line": "——def old_function():", "end_line": "——    return old_value", "text": "def new_function():\n    return new_value"}]}
 ```
 
-`EditFile` accepts an `edits` array containing `replace`  or `delete` operations. Its line targets come from the latest `ReadFile` result. `ResourceManager` can add files as editable or read-only and remove them from context.
+`WriteFile` accepts an `edits` array containing `replace`, `delete`, `insert`, or `create` operations. Its line targets come from the latest `ReadFile` result. A `create` edit only needs `file_path` and `text`; it writes a new file and fails if the path already exists. `ManageResources` can add files as editable or read-only and remove them from context.
 
 #### 4. Verification Phase
 
 Changes are verified with the available tools:
 
 ```text
-Tool Call: GitDiff
-Arguments: {}
+Tool Call: Shell
+Arguments: {"command": "git diff"}
 
 Tool Call: ReadFile
 Arguments: {"read": [{"file_path": "main.py", "range_start": "@000", "range_end": "000@"}]}
@@ -133,7 +133,7 @@ Tool Call: UndoChange
 Arguments: {"change_id": "..."}
 ```
 
-`GitDiff` is available when enabled in the configuration; it is excluded by default.
+`Shell` can run any verification command, including `git diff`.
 
 #### 5. Completion Phase
 
@@ -155,7 +155,7 @@ Agent Mode can also be configured directly in your configuration file. See the [
 #### Configuration Options
 
 - **`large_file_token_threshold`**: Maximum token threshold for large file warnings (default: `8192`)
-- **`skip_cli_confirmations`**: YOLO mode; `yolo` is accepted as an alias (default: `false`)
+- **`approvals`**: The canonical per-agent approval policy for confirmations and the shell command guard. Mirrors `security-config.approvals` with `mode`, `behavior`, and `categories`, layered on top of the global policy (see [Approval Configuration](#agent-mode-how-agent-mode-works-agent-configuration-approval-configuration))
 - **`allowed_commands`**: Array of glob patterns for commands that can be executed without prompting. Example: `["wc -l*"]` (default: `[]`)
 - **`tools_includelist`**: Array of tool names to allow. When non-empty, only these tools are available; `yield` is automatically retained.
 - **`tools_excludelist`**: Array of tool names to exclude
@@ -171,13 +171,35 @@ Agent Mode can also be configured directly in your configuration file. See the [
 - **`hot_reload`**: When enabled, skills configuration is hot-reloaded automatically (default: `false`)
 - **`command_timeout`**: Seconds used when waiting for background command completion (default: `30`)
 - **`diff_colors`**: When enabled, edit diffs use color-coded removed, added, and context lines (default: `true`)
-- **`allow_orchestration`**: Enables the `Orchestrate` tool and its context block (default: `true`)
+- **`allow_scripting`**: Enables the `Script` tool and its context block (default: `true`). `allow_orchestration` is accepted as a deprecated alias; when both are set, `allow_scripting` wins.
 
-- **`orchestration`**: A nested configuration object for the Orchestrate tool's Python sandbox. When absent or empty, the sandbox runs with default restrictions. See [Orchestration Configuration](#agent-mode-how-agent-mode-works-agent-configuration-orchestration-configuration) below for details.
+- **`orchestration`**: A nested configuration object for the Script tool's Python sandbox. When absent or empty, the sandbox runs with default restrictions. See [Orchestration Configuration](#agent-mode-how-agent-mode-works-agent-configuration-orchestration-configuration) below for details.
+
+#### Approval Configuration
+
+The `approvals` object accepts the same keys as `security-config.approvals`:
+
+- **`mode`**: `auto` *(default)*, `manual`, or `yolo`. `auto` auto-approves routine work but runs flagged shell commands through the guard; `yolo` skips confirmations and guard evaluation entirely.
+- **`behavior`**: `block` *(default)* or `ask` — what to do when the guard flags a command in an enabled category in `auto` mode.
+- **`categories`**: Mapping of `catastrophe`, `git`, `remote`, `containers`, and `compromise` to booleans. A category set to `false` disables its guard prompts.
+
+`approvals` is the canonical way to configure agent confirmations; runtime code reads only the resolved `ApprovalsPolicy`. The per-agent policy is layered over the global policy, so it only needs to specify the keys it changes. For example, setting `mode: yolo` keeps the global category toggles but skips confirmations and guard evaluation.
+
+
+```yaml
+agent-config:
+  approvals:
+    mode: auto
+    behavior: block
+    categories:
+      git: false
+```
+
+To disable confirmations for this agent, use `approvals.mode: yolo`.
 
 #### Orchestration Configuration
 
-The `Orchestrate` tool runs user code in a secure Python sandbox with the following restrictions:
+The `Script` tool runs user code in a secure Python sandbox with the following restrictions:
 - **No imports** — only pre-imported modules (`re`, `math`, `itertools`, `collections`,
   `datetime`, `traceback`, `json`, `pathlib`) are available
 - **No private/dunder access** — attributes starting with `_` are blocked
@@ -221,9 +243,9 @@ agent-config:
 
 #### Essential Tools
 
-Only `Yield` is protected as an essential registry tool. Other tools, including `ResourceManager` and `ReadFile`, can be restricted by includelist/excludelist settings.
+Only `Yield` is protected as an essential registry tool. Other tools, including `ManageResources` and `ReadFile`, can be restricted by includelist/excludelist settings.
 
-- `ResourceManager` - Add, drop, and make files editable in context
+- `ManageResources` - Add, drop, and make files editable in context
 - `ReadFile` - Read file contents with virtual content IDs
 - `Yield` - Complete the task and wait for active child agents
 
@@ -287,7 +309,7 @@ Tools are loaded automatically when the registry is built and will be available 
 
 #### Sub-agent Behavior
 
-`Delegate` accepts one or more delegation objects. Each delegation includes a registered sub-agent `name`, a `prompt`, and optional `async` and `persist` flags. Asynchronous delegations run in the background; synchronous delegations wait for the sub-agent result. The system uses `Yield` to wait for outstanding child tasks when finishing the parent task.
+`Delegate` accepts one or more delegation objects. Each delegation includes a registered sub-agent `name`, a `prompt`, and optional `working_dir`, `async` and `persist` properties. `working_dir` sets that delegation's working directory and resolves relative paths against the dispatching agent's root. Asynchronous delegations run in the background; synchronous delegations wait for the sub-agent result. The system uses `Yield` to wait for outstanding child tasks when finishing the parent task.
 
 Sub-agent results are reported back to the parent conversation as summaries or errors. Sub-agents use `auto_reap: true` by default, so completed agents can be removed automatically after their work and descendants finish. Independent agents may be cleaned up shortly after completion, while the service also reaps completed agents when the configured limit requires space. Set `max_sub_agents` to `-1` to remove the limit on simultaneous sub agents.
 
@@ -300,11 +322,13 @@ The following context blocks are available and can be customized using `include_
 **Included by default:**
 
 - **`environment_info`**: Working directory, platform, date, language, and repository details
+- **`browser_automation`**: browser-harness usage guidance, included when browser-harness is installed
+- **`app_automation`**: app-harness usage guidance, included when the app-harness bridge is installed or running
 - **`todo_list`**: Current tasks managed through `UpdateTodoList`
 - **`skills`**: Available skills and their configuration
 - **`servers`**: Connected, filtered, and disconnected MCP servers
 - **`sub_agents`**: Registered sub-agents (shown to the primary agent; nested agents require nested delegation to see child-agent context)
-- **`orchestration`**: Orchestrate guidance when `allow_orchestration` is enabled
+- **`orchestration`**: Script guidance when `allow_scripting` is enabled
 
 **Available when explicitly included:**
 
@@ -333,8 +357,8 @@ agent: true
 # Agent Mode configuration
 agent-config:
   # Tool configuration
-  tools_includelist: ["resourcemanager", "readfile", "yield"]
-  tools_excludelist: ["command"]
+  tools_includelist: ["manageresources", "readfile", "yield"]
+  tools_excludelist: ["shell"]
   tools_paths: ["./custom-tools", "~/my-tools"]
 
   # Server configuration
@@ -353,12 +377,21 @@ agent-config:
   # Performance and behavior settings
   large_file_token_threshold: 8192
   command_timeout: 30
-  skip_cli_confirmations: false
   allowed_commands: ["wc -l*"]
   show_lint_errors: false
   hot_reload: false
-  diff_colors: true
-  allow_orchestration: true
+  # Per-agent approval policy (overrides security-config.approvals)
+  approvals:
+    mode: auto
+    behavior: block
+    categories:
+      catastrophe: true
+      git: true
+      remote: true
+      containers: true
+      compromise: true
+  # allow_orchestration is accepted as a deprecated alias for allow_scripting
+  allow_scripting: true
 
   # Orchestration sandbox configuration
   orchestration:
@@ -379,6 +412,7 @@ agent-config:
 
 This configuration system allows for fine-grained control over which tools are available in Agent Mode, enabling security-conscious deployments and specialized workflows while maintaining essential functionality.
 
+
 ### Skills
 
 Agent Mode includes a powerful skills system that allows you to extend the AI's capabilities with custom instructions, reference materials, scripts, and assets. Skills are configured through the `agent-config` parameter in the YAML configuration file.
@@ -391,6 +425,51 @@ agent-config:
 ```
 
 For complete documentation on creating and using skills, including skill directory structure, SKILL.md format, and best practices, see the [Skills documentation](https://github.com/cecli-dev/cecli/blob/main/cecli/website/docs/config/skills.md).
+
+### Tool Result Schema
+
+Every tool call returns a normalized `ToolResult`. It is a `dict` subclass, so key access and normal dict methods work, and the top-level keys are also available as attributes. The same shape is serialized as JSON when a tool response is returned to the model.
+
+```json
+{
+  "result": [
+    {
+      "content": "120|def main():",
+      "_": {"file_path": "/repo/app.py", "status": "current"}
+    }
+  ],
+  "errors": [],
+  "details": []
+}
+```
+
+- `result` — list of output records. Each record has:
+  - `content`: the primary output, usually a string. Some tools return structured content.
+  - `_`: tool-specific metadata such as `file_path`, line ranges, match counts or status. It is `{}` when the tool has no metadata.
+- `errors` — list of errors reported by the tool. A non-empty list does not always mean the call failed: a tool may report partial failures while still returning useful `result` content.
+- `details` — list of additional context, warnings or hints that are useful but not part of the primary output.
+
+Empty `result` means the tool produced no output. Tools that return multiple records, such as batch reads or searches, add one `result` item per record.
+
+From a hook (or any code using `HookHelpers`):
+
+```python
+output = await HookHelpers.call_tool(
+    coder, "local", "ReadFile", {"read": [{"file_path": "app.py"}]}
+)
+
+for item in output["result"]:
+    print(item["content"])
+    print(item.get("_", {}))
+
+for error in output["errors"]:
+    print(error)
+
+# Attribute access is equivalent to key access:
+first_content = output.result[0].content
+```
+
+The same `ToolResult` is returned by `Agent.get_tool(...).call(...)` inside the `Script` sandbox and by `HookHelpers.call_tool()` in [hooks](hooks.html#hooks-hook-helpers), so result-parsing code can be reused across both.
 
 ### Benefits
 - **Autonomous operation**: Reduces need for manual file management

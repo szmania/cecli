@@ -3,6 +3,8 @@ import json
 import os
 import platform
 import subprocess
+import sys
+import sysconfig
 import types
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -17,7 +19,13 @@ from cecli.commands import SwitchCoderSignal
 from cecli.dump import dump
 from cecli.helpers.file_searcher import handle_core_files
 from cecli.io import InputOutput
-from cecli.main import check_gitignore, load_dotenv_files, main, setup_git
+from cecli.main import (
+    check_gitignore,
+    ensure_scripts_on_path,
+    load_dotenv_files,
+    main,
+    setup_git,
+)
 from cecli.utils import (
     ChdirTemporaryDirectory,
     GitTemporaryDirectory,
@@ -97,8 +105,59 @@ def git_temp_dir():
         yield Path(temp_dir)
 
 
+def test_ensure_scripts_on_path_prepends_missing_dirs(monkeypatch, tmp_path):
+    scripts = tmp_path / "venv-bin"
+    scripts.mkdir()
+    exe_dir = tmp_path / "python-dir"
+    exe_dir.mkdir()
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    missing = tmp_path / "missing"
+
+    monkeypatch.setenv("PATH", os.pathsep.join([str(existing), str(missing)]))
+    monkeypatch.setattr(sys, "executable", str(exe_dir / "python"))
+    monkeypatch.setattr(
+        sysconfig, "get_path", lambda name: str(scripts) if name == "scripts" else None
+    )
+
+    ensure_scripts_on_path()
+
+    entries = os.environ["PATH"].split(os.pathsep)
+    assert entries[:2] == [str(scripts), str(exe_dir)]
+    assert entries[2:] == [str(existing), str(missing)]
+
+
+def test_ensure_scripts_on_path_dedupes_existing_entries(monkeypatch, tmp_path):
+    scripts = tmp_path / "venv-bin"
+    scripts.mkdir()
+
+    monkeypatch.setenv("PATH", str(scripts))
+    monkeypatch.setattr(sys, "executable", str(scripts / "python"))
+    monkeypatch.setattr(sysconfig, "get_path", lambda name: str(scripts))
+
+    ensure_scripts_on_path()
+
+    assert os.environ["PATH"] == str(scripts)
+
+
+def test_main_forces_utf8_stdio_encoding(dummy_io, monkeypatch):
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+
+    main(["--no-git", "--exit", "--yes-always"], **dummy_io)
+
+    assert os.environ["PYTHONIOENCODING"] == "utf-8"
+
+
 def test_main_with_empty_dir_no_files_on_command(dummy_io):
     main(["--no-git", "--exit", "--yes-always"], **dummy_io)
+
+
+def test_main_ignores_acp_outside_command_line(dummy_io, monkeypatch, capsys):
+    # ACP mode starts before config is read, so only the --acp flag can turn it on
+    monkeypatch.setenv("CECLI_ACP", "1")
+    coder = main(["--no-git", "--exit", "--yes-always"], **dummy_io, return_coder=True)
+    assert type(coder.io._target) is InputOutput
+    assert "pass --acp on the command line" in capsys.readouterr().err
 
 
 def test_main_with_empty_dir_new_file(dummy_io):
@@ -185,6 +244,26 @@ def test_main_with_git_config_yml(dummy_io, mock_coder, git_temp_dir):
     main([], **dummy_io)
     _, kwargs = mock_coder.call_args
     assert kwargs["auto_commits"] is True
+
+
+def test_main_loads_single_workspace_from_local_file(dummy_io, git_temp_dir):
+    from cecli.helpers.agents.service import AgentService
+
+    project_dir = Path(git_temp_dir) / "app"
+    make_repo(str(project_dir))
+    Path(".cecli.workspaces.yml").write_text(
+        f"name: file-workspace\nprojects:\n  - name: app\n    path: {project_dir}\n"
+    )
+
+    registry = AgentService.get_registry()
+    previous_registry = dict(registry)
+
+    try:
+        main(["--no-git", "--exit", "--yes-always"], **dummy_io)
+        assert "ws:app" in AgentService.get_registry()
+    finally:
+        registry.clear()
+        registry.update(previous_registry)
 
 
 def test_main_with_empty_git_dir_new_subdir_file(dummy_io, git_temp_dir):
@@ -685,29 +764,15 @@ def test_model_metadata_file(dummy_io, git_temp_dir):
     assert coder.main_model.info["max_input_tokens"] == 1234
 
 
-def test_sonnet_and_cache_options(dummy_io, git_temp_dir, mocker):
+def test_default_map_refresh_is_files(dummy_io, git_temp_dir, mocker):
     MockRepoMap = mocker.patch("cecli.coders.base_coder.RepoMap")
     mock_repo_map = MagicMock()
     mock_repo_map.max_map_tokens = 1000
     MockRepoMap.return_value = mock_repo_map
-    main(["--sonnet", "--cache-prompts", "--exit", "--yes-always"], **dummy_io)
+    main(["--sonnet", "--exit", "--yes-always"], **dummy_io)
     MockRepoMap.assert_called_once()
     call_args, call_kwargs = MockRepoMap.call_args
     assert call_kwargs.get("refresh") == "files"
-
-
-def test_sonnet_and_cache_prompts_options(dummy_io, git_temp_dir):
-    coder = main(
-        ["--sonnet", "--cache-prompts", "--exit", "--yes-always"], **dummy_io, return_coder=True
-    )
-    assert coder.add_cache_headers
-
-
-def test_4o_and_cache_options(dummy_io, git_temp_dir):
-    coder = main(
-        ["--4o", "--cache-prompts", "--exit", "--yes-always"], **dummy_io, return_coder=True
-    )
-    assert not coder.add_cache_headers
 
 
 def test_return_coder(dummy_io, git_temp_dir):
@@ -753,6 +818,9 @@ def test_boolean_flags(flag_arg, attr_name, expected, dummy_io, git_temp_dir):
 def test_no_verify_ssl_sets_model_info_manager(dummy_io, git_temp_dir, mocker):
     mock_set_verify_ssl = mocker.patch("cecli.models.ModelInfoManager.set_verify_ssl")
     mock_model = mocker.patch("cecli.models.Model")
+    # Startup now builds the default agent coder, so the fully mocked model
+    # must return a real int for map tokens (base_coder compares it to 0).
+    mock_model.return_value.get_repo_map_tokens.return_value = 0
     mock_model.return_value.info = {}
     mock_model.return_value.name = "gpt-4"
     mock_model.return_value.validate_environment.return_value = {
@@ -881,6 +949,31 @@ def test_invalid_edit_format(dummy_io, git_temp_dir, mocker, capsys):
     stderr_output = captured.err
     assert "invalid choice" in stderr_output
     assert "not-a-real-format" in stderr_output
+
+
+def test_default_edit_format_is_agent(dummy_io, git_temp_dir):
+    coder = main(["--exit", "--yes-always"], **dummy_io, return_coder=True)
+    assert coder.edit_format == "agent"
+
+
+@pytest.mark.parametrize(
+    "flag_arg,expected_format",
+    [
+        ("--edit-format", "whole"),
+        ("--chat-mode", "whole"),
+        (None, "agent"),
+    ],
+    ids=["edit_format_flag", "chat_mode_alias", "unset_defaults_to_agent"],
+)
+def test_edit_format_flag_overrides_agent_default(
+    flag_arg, expected_format, dummy_io, git_temp_dir, mock_coder
+):
+    args = ["--exit", "--yes-always"]
+    if flag_arg:
+        args = [flag_arg, expected_format] + args
+    main(args, **dummy_io)
+    _, kwargs = mock_coder.call_args
+    assert kwargs["edit_format"] == expected_format
 
 
 @pytest.mark.parametrize(
@@ -1050,8 +1143,17 @@ def test_main_exit_with_git_command_not_found(dummy_io, git_temp_dir, mocker):
 
 
 def test_reasoning_effort_option(dummy_io, git_temp_dir):
+    # Fix the model so the assertion does not depend on which provider keys are set.
     coder = main(
-        ["--reasoning-effort", "3", "--no-check-model-accepts-settings", "--yes-always", "--exit"],
+        [
+            "--model",
+            "gpt-3.5-turbo",
+            "--reasoning-effort",
+            "3",
+            "--no-check-model-accepts-settings",
+            "--yes-always",
+            "--exit",
+        ],
         **dummy_io,
         return_coder=True,
     )

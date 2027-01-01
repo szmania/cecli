@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import json
+import logging
 import platform
 import queue
 import time
@@ -14,32 +15,43 @@ from rich.color import ColorSystem
 from rich.style import Style
 from textual import events
 from textual.app import App, ComposeResult
+from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.theme import Theme
+from textual.widgets import Static
 
 from cecli import __version__
 from cecli.decoding import safe_open
 from cecli.editor import pipe_editor
 from cecli.helpers import queues
 from cecli.helpers.agents.service import AgentService
+from cecli.helpers.completion import find_at_mention
 from cecli.helpers.coroutines import is_active
-from cecli.helpers.file_system import FileSystemService
-from cecli.io import CommandCompletionException
+from cecli.helpers.file_system import FileSystemService, directory_completions
 
 from .widgets import (
+    BackgroundCommandsPanel,
+    BtwPanel,
     CompletionBar,
     FileList,
+    FloatingPanels,
     InputArea,
     InputContainer,
     KeyHints,
     MainFooter,
     OutputContainer,
     StatusBar,
+    TodoPanel,
 )
 from .widgets.output import CostUpdate
 
 IS_WINDOWS = False
 if platform.system() == "Windows":
     IS_WINDOWS = True
+
+MODIFIER_ORDER = ("alt", "ctrl", "shift", "super")
+
+logger = logging.getLogger(__name__)
 
 
 class TUI(App):
@@ -60,9 +72,17 @@ class TUI(App):
         # Binding("escape", "interrupt", "Interrupt", show=True),
     ]
 
+    PANELS = {
+        "commands": "#background-commands-panel",
+        "plans": "#todo-panel",
+        "asides": "#btw-panel",
+    }
+
     def __init__(self, coder_worker, output_queue, input_queue, args):
         """Initialize the cecli TUI app."""
         super().__init__()
+
+        patch_textual_kitty_alt_modifier()
         self.worker = coder_worker
         self.output_queue = output_queue
         self.input_queue = input_queue
@@ -116,97 +136,40 @@ class TUI(App):
         if other.get("use_terminal_background", True):
             patch_textual_strip_render_with_cache()
 
-        self.bind(
-            self._encode_keys(self.get_keys_for("newline")),
-            "noop",
-            description="New Line",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("submit")), "noop", description="Submit", show=True
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("cycle_forward")),
-            "noop",
-            description="Cycle Forward",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("cycle_backward")),
-            "noop",
-            description="Cycle Backward",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("prev_agent")),
-            "switch_prev_agent",
-            description="Previous Agent",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("next_agent")),
-            "switch_next_agent",
-            description="Next Agent",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("main_agent")),
-            "switch_to_primary",
-            description="Main Agent",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("cancel")),
-            "interrupt",
-            description="Cancel",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("editor")),
-            "open_editor",
-            description="Editor",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("history")),
-            "history_search",
-            description="History Search",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("focus")),
-            "focus_input",
-            description="Focus Input",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("stop")),
-            "interrupt",
-            description="Interrupt",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("clear")),
-            "clear_output",
-            description="Clear",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("quit")), "quit", description="Quit", show=True
+        app_bindings = (
+            # Input-context keys stay non-priority so InputArea can keep
+            # handling selection, completion, and submit behavior.
+            ("newline", "noop", "New Line", False, True),
+            ("submit", "noop", "Submit", False, True),
+            ("cycle_forward", "noop", "Cycle Forward", False, True),
+            ("cycle_backward", "noop", "Cycle Backward", False, True),
+            ("cancel", "interrupt", "Cancel", False, True),
+            ("stop", "interrupt", "Interrupt", False, True),
+            # These actions must work regardless of which widget has focus.
+            ("prev_agent", "switch_prev_agent", "Previous Agent", True, True),
+            ("next_agent", "switch_next_agent", "Next Agent", True, True),
+            ("main_agent", "switch_to_primary", "Main Agent", True, True),
+            ("panel_up", "scroll_panel_up", "Scroll Panels Up", True, False),
+            ("panel_down", "scroll_panel_down", "Scroll Panels Down", True, False),
+            ("editor", "open_editor", "Editor", True, True),
+            ("history", "history_search", "History Search", True, True),
+            ("focus", "focus_input", "Focus Input", True, True),
+            ("clear", "clear_output", "Clear", True, True),
+            ("quit", "quit", "Quit", True, True),
+            ("voice", "start_voice", "Record Voice", True, True),
+            ("paste", "paste_clipboard", "Paste Clipboard", True, True),
+            ("panels", "toggle_floating_panels", "Toggle Panels", True, False),
+            ("panel_cycle", "cycle_panel", "Cycle Panels", True, False),
         )
 
-        self.bind(
-            self._encode_keys(self.get_keys_for("voice")),
-            "start_voice",
-            description="Record Voice",
-            show=True,
-        )
-        self.bind(
-            self._encode_keys(self.get_keys_for("paste")),
-            "paste_clipboard",
-            description="Paste Clipboard",
-            show=True,
-        )
+        for binding_type, action, description, priority, show in app_bindings:
+            self._bind_key(
+                binding_type,
+                action,
+                description=description,
+                priority=priority,
+                show=show,
+            )
 
         self.register_theme(BASE_THEME)
         self.theme = "cecli"
@@ -214,7 +177,7 @@ class TUI(App):
     @property
     def render_markdown(self):
         """Return whether markdown rendering is enabled."""
-        return self.tui_config.get("other", {}).get("render_markdown", True)
+        return bool(getattr(self.args, "markdown", False))
 
     def _get_config(self):
         """
@@ -286,11 +249,15 @@ class TUI(App):
             "output_down": "shift+pagedown",
             "next_agent": "alt+ctrl+right",
             "prev_agent": "alt+ctrl+left",
-            "main_agent": "alt+ctrl+up",
+            "main_agent": "alt+ctrl+home",
+            "panel_up": "alt+ctrl+up",
+            "panel_down": "alt+ctrl+down",
             "editor": "ctrl+o",
             "history": "alt+shift+h",
             "voice": "ctrl+r",
             "paste": "alt+v",
+            "panels": "alt+p",
+            "panel_cycle": "alt+o",
             "focus": "ctrl+f",
             "cancel": "ctrl+c",
             "clear": "ctrl+l",
@@ -299,7 +266,6 @@ class TUI(App):
 
         # Default settings for the "other" section
         default_other = {
-            "render_markdown": False,
             "use_terminal_background": False,
         }
 
@@ -362,13 +328,21 @@ class TUI(App):
         # Git info loaded in on_mount to avoid blocking startup
         yield OutputContainer(id="output")
         yield StatusBar(id="status-bar")
-        yield InputContainer(
-            InputArea(history_file=history_file, id="input"),
-            FileList(id="file-list", classes="empty"),
-            id="input-container",
-            coder_mode=coder_mode,
-        )
-        yield KeyHints(id="key-hints")
+        with Horizontal(id="input-row"):
+            with Vertical(id="input-column"):
+                yield InputContainer(
+                    InputArea(history_file=history_file, id="input"),
+                    FileList(id="file-list", classes="empty"),
+                    id="input-container",
+                    coder_mode=coder_mode,
+                )
+                yield KeyHints(id="key-hints")
+            with Vertical(id="extensions-column"):
+                yield FloatingPanels(id="floating-panels")
+                yield Static(
+                    f"{self.get_keys_for('panels')} to toggle",
+                    id="extensions-hint",
+                )
         yield MainFooter(
             model_name=model_name,
             project_name=project_name,
@@ -376,6 +350,10 @@ class TUI(App):
             coder_mode=coder_mode,
             id="footer",
         )
+
+        yield BackgroundCommandsPanel(id="background-commands-panel")
+        yield TodoPanel(id="todo-panel")
+        yield BtwPanel(id="btw-panel")
 
     BANNER_COLORS = [
         "spring_green2",
@@ -417,6 +395,8 @@ class TUI(App):
         # Cheap poll for git branch changes (HEAD) rather than a full git
         # resolve on a fixed cadence; only refresh the footer when it changes.
         self.set_interval(5, self._check_git_branch)
+
+        self.set_interval(1, self._refresh_overlay_subtitles)
 
         self.worker.start()
         self.query_one("#input").focus()
@@ -495,35 +475,27 @@ class TUI(App):
         except Exception:
             pass
 
-    def _update_key_hints_for_commands(self, text: str, is_completion: bool = False):
+    def _update_key_hints_for_commands(self, text: str):
         """
-        Update key hints left area with command description.
-
-        Handles both regular input text and completion suggestions.
+        Update key hints left area with command or subcommand description.
 
         Args:
-            text: The text to analyze (input text or completion suggestion)
-            is_completion: Whether this is a completion suggestion (default: False)
+            text: The text to analyze (input text or completion preview)
         """
         # Check if text starts with slash
         if text.startswith("/"):
-            # Extract command name
-            # For completions, we just need to remove the leading slash
-            # For regular input, we need to extract the first word after slash
-            if is_completion:
-                # Completion suggestion like "/help" - just remove leading slash
-                cmd_name = text[1:].strip()
-            else:
-                # Regular input like "/help arg1 arg2" - extract first word
-                parts = text[1:].strip().split()
-                cmd_name = parts[0] if parts else ""
+            # Extract the command name and optional subcommand. Completion
+            # previews are inserted text, so the same parsing works for both.
+            parts = text[1:].strip().split()
+            cmd_name = parts[0] if parts else ""
+            subcommand = parts[1].lower() if len(parts) > 1 else ""
 
             # Get command description if we have a command name
             if cmd_name:
                 try:
                     from cecli.commands.utils.registry import CommandRegistry
 
-                    description = CommandRegistry.get_command_description(cmd_name)
+                    description = CommandRegistry.get_command_description(cmd_name, subcommand)
                     if description:
                         self.update_key_hints_left(f"{description}")
                         return
@@ -547,13 +519,49 @@ class TUI(App):
                     footer.update_git("No Repo")
 
     def check_output_queue(self):
-        """Process messages from coder worker."""
+        """Drain and process messages from the coder worker."""
+        messages = []
         try:
             while True:
-                msg = self.output_queue.get_nowait()
-                self.handle_output_message(msg)
+                messages.append(self.output_queue.get_nowait())
         except queue.Empty:
             pass
+
+        for msg in self._coalesce_stream_chunks(messages):
+            self.handle_output_message(msg)
+
+    @staticmethod
+    def _coalesce_stream_chunks(messages: list) -> list:
+        """Merge contiguous stream chunks belonging to the same container.
+
+        Coalescing a tick's worth of chunks avoids scheduling a worker per
+        chunk while preserving the original message order.
+        """
+        coalesced = []
+        pending = None
+
+        for msg in messages:
+            if msg.get("type") == "stream_chunk":
+                if pending is not None and pending.get("coder_uuid") == msg.get("coder_uuid"):
+                    pending["text"] += msg["text"]
+                    continue
+
+                if pending is not None:
+                    coalesced.append(pending)
+
+                pending = dict(msg)
+                continue
+
+            if pending is not None:
+                coalesced.append(pending)
+                pending = None
+
+            coalesced.append(msg)
+
+        if pending is not None:
+            coalesced.append(pending)
+
+        return coalesced
 
     def handle_output_message(self, msg):
         msg_type = msg["type"]
@@ -814,10 +822,11 @@ class TUI(App):
     def on_resize(self) -> None:
         file_list = self.query_one("#file-list", FileList)
         file_list.update_files()
+        self._position_panel()
 
     def on_input_area_text_changed(self, message: InputArea.TextChanged):
         """Handle text changes in input area."""
-        self._update_key_hints_for_commands(message.text, is_completion=False)
+        self._update_key_hints_for_commands(message.text)
 
     def on_input_area_submit(self, message: InputArea.Submit):
         """Handle input submission."""
@@ -925,6 +934,18 @@ class TUI(App):
             self._handle_spawn_agent_command(user_input, stripped)
             return
 
+        # Intercept /btw so side questions can be asked while the agent is
+        # generating, matching the immediate /spawn-agent dispatch.
+        if stripped == "/btw" or stripped.startswith("/btw "):
+            self._handle_btw_command(user_input, stripped)
+            return
+
+        # Intercept /creator to spawn the creator sub-agent immediately, even
+        # while the primary coder is generating.
+        if stripped == "/creator" or stripped.startswith("/creator "):
+            self._handle_creator_command(user_input, stripped)
+            return
+
         # Intercept /workspace <ws:name> to open an already-registered workspace
         # sub-agent immediately, mirroring /spawn-agent.
         if stripped == "/workspace" or stripped.startswith("/workspace "):
@@ -933,19 +954,21 @@ class TUI(App):
                 self._handle_workspace_command(user_input, stripped)
                 return
 
-        # Intercept queue management commands (/queue, /list-queue, /remove-queue,
-        # /insert-queue) to dispatch immediately without a full generation cycle -
-        # they only modify the active coder's prompt_queue.
-        if (
-            stripped == "/queue"
-            or stripped.startswith("/queue ")
-            or stripped == "/list-queue"
-            or stripped == "/remove-queue"
-            or stripped.startswith("/remove-queue ")
-            or stripped == "/insert-queue"
-            or stripped.startswith("/insert-queue ")
-        ):
+        # Intercept queue management commands (/queue add/insert/list/remove)
+        # to dispatch immediately without a full generation cycle - they only
+        # modify the active coder's prompt_queue. /queue run is left to the
+        # normal command path so queue draining behaves like the old /run-queue.
+        is_queue_command = stripped == "/queue" or stripped.startswith("/queue ")
+        is_queue_run = stripped == "/queue run" or stripped.startswith("/queue run ")
+        if is_queue_command and not is_queue_run:
             self._handle_queue_command(stripped)
+            return
+
+        if stripped == "/open" or stripped.startswith("/open "):
+            parts = stripped.split(maxsplit=1)
+            panel_name = parts[1].strip().lower() if len(parts) > 1 else "commands"
+            self.query_one("#input", InputArea).value = ""
+            self.open_panel(panel_name)
             return
 
         # Save to history before clearing
@@ -1025,10 +1048,11 @@ class TUI(App):
                 queues.wake_input_waiters()
 
     def _handle_queue_command(self, stripped: str) -> None:
-        """Dispatch /queue, /list-queue and /remove-queue immediately.
+        """Dispatch queue subcommands that only mutate ``prompt_queue``.
 
-        These commands only mutate the active coder's ``prompt_queue``, so they
-        are handled here without running a full generation cycle.
+        These commands are handled here without running a full generation
+        cycle. ``/queue run`` is not intercepted; it needs the normal command
+        path so the queue drain can signal correctly.
         """
         from cecli.helpers import command_queue
         from cecli.helpers.agents.service import AgentService
@@ -1041,10 +1065,18 @@ class TUI(App):
         active_coder = (
             AgentService.get_instance(self.worker.coder).foreground_coder or self.worker.coder
         )
-        cmd, _, args = stripped.partition(" ")
+        _, _, raw_args = stripped.partition(" ")
+        raw_args = raw_args.strip()
+        sub, _, args = raw_args.partition(" ")
+        sub = sub.lower()
         args = args.strip()
 
-        if cmd == "/queue":
+        if sub not in {"add", "insert", "list", "remove"}:
+            # Legacy shorthand: everything after /queue is an add prompt.
+            args = raw_args
+            sub = "add"
+
+        if sub == "add":
             if not args:
                 self.show_error("Usage: /queue <prompt text>")
                 return
@@ -1060,7 +1092,7 @@ class TUI(App):
                 f"Prompt queued at position {position} (id: {item['id']})"
             )
 
-        elif cmd == "/list-queue":
+        elif sub == "list":
             items = command_queue.list_queue(active_coder)
             if not items:
                 self._get_visible_container().add_output("Queue is empty.")
@@ -1075,10 +1107,10 @@ class TUI(App):
 
             self._get_visible_container().add_output("\n".join(lines))
 
-        elif cmd == "/insert-queue":
+        elif sub == "insert":
             parts = args.split(maxsplit=1)
             if len(parts) != 2:
-                self.show_error("Usage: /insert-queue <index> <prompt text>")
+                self.show_error("Usage: /queue insert <index> <prompt text>")
                 return
 
             try:
@@ -1098,9 +1130,9 @@ class TUI(App):
                 f"Prompt inserted at position {index + 1} (id: {item['id']})"
             )
 
-        elif cmd == "/remove-queue":
+        elif sub == "remove":
             if not args:
-                self.show_error("Usage: /remove-queue <index|*>")
+                self.show_error("Usage: /queue remove <index|*>")
                 return
 
             if args == "*":
@@ -1113,7 +1145,7 @@ class TUI(App):
             try:
                 index = int(args)
             except ValueError:
-                self.show_error("Usage: /remove-queue <index|*>")
+                self.show_error("Usage: /queue remove <index|*>")
                 return
 
             removed = command_queue.remove_from_queue(active_coder, index - 1)
@@ -1156,6 +1188,57 @@ class TUI(App):
             await SpawnAgentCommand.execute(coder.io, coder, spawn_args)
 
         self.worker.loop.call_soon_threadsafe(lambda: self.worker.loop.create_task(_run_spawn()))
+
+    def _handle_btw_command(self, user_input: str, stripped: str) -> None:
+        """Dispatch /btw immediately without entering the generation queue."""
+        from cecli.commands.btw import BtwCommand
+
+        parts = stripped.split(maxsplit=1)
+        btw_args = parts[1].strip() if len(parts) > 1 else ""
+
+        input_area = self.query_one("#input", InputArea)
+        input_area.value = ""
+
+        if not btw_args:
+            self.show_error("Usage: /btw [-n|--no-context] <question>")
+            return
+
+        input_area.save_to_history(user_input)
+        self.add_user_message(user_input)
+
+        coder = self._get_visible_coder()
+
+        if self.worker.loop is None:
+            self.show_error("Worker loop not available. Cannot run /btw.")
+            return
+
+        async def _run_btw():
+            await BtwCommand.execute(coder.io, coder, btw_args)
+
+        self.worker.loop.call_soon_threadsafe(lambda: self.worker.loop.create_task(_run_btw()))
+
+    def _handle_creator_command(self, user_input: str, stripped: str) -> None:
+        """Dispatch /creator immediately without a full generation cycle."""
+        from cecli.commands.creator import CreatorCommand
+
+        parts = stripped.split(maxsplit=1)
+        creator_args = parts[1].strip() if len(parts) > 1 else ""
+
+        input_area = self.query_one("#input", InputArea)
+        input_area.value = ""
+
+        input_area.save_to_history(user_input)
+        self.add_user_message(user_input)
+
+        coder = self.worker.coder
+        if self.worker.loop is None:
+            self.show_error("Worker loop not available. Cannot spawn creator sub-agent.")
+            return
+
+        async def _run_creator():
+            await CreatorCommand.execute(coder.io, coder, creator_args)
+
+        self.worker.loop.call_soon_threadsafe(lambda: self.worker.loop.create_task(_run_creator()))
 
     def _handle_workspace_command(self, user_input: str, stripped: str) -> None:
         """Dispatch /workspace <ws:name> immediately without a full generation cycle.
@@ -1226,10 +1309,27 @@ class TUI(App):
         output_container = self._get_visible_container()
         output_container.action_page_down()
 
+    def on_key(self, event) -> None:
+        """Copy selected log text on cancel even when InputArea is unfocused or disabled."""
+        if self.is_key_for("cancel", event.key):
+            selected = self.get_selected_log_text()
+            if selected is not None:
+                self.copy_to_clipboard(selected)
+                self.clear_selected_log_text()
+                event.stop()
+                event.prevent_default()
+
     def action_interrupt(self):
         """
         Interrupt the current task, or copy selected text to clipboard.
         """
+        if self.get_selected_log_text() is not None:
+            self.copy_selected_log_text()
+            return
+
+        if self._panel_is_visible():
+            self.action_close_panel()
+            return
 
         # Determine which coder is in the foreground
         coder = self.worker.coder if self.worker else None
@@ -1269,6 +1369,149 @@ class TUI(App):
 
         # Delay exit to allow status bar to render
         self.set_timer(0.3, self._do_quit)
+
+    def action_toggle_floating_panels(self):
+        """Show or hide the floating status panels."""
+        try:
+            self.query_one(FloatingPanels).toggle_visible()
+        except Exception:
+            pass
+
+    def open_panel(self, name: str):
+        """Show a floating panel by name, centered over the TUI."""
+        selector = self.PANELS.get(name)
+
+        if selector is None:
+            self.show_error(f"Unknown panel: {name}")
+            return
+
+        try:
+            panel = self.query_one(selector)
+        except Exception:
+            return
+
+        for other_selector in self.PANELS.values():
+            if other_selector == selector:
+                continue
+
+            try:
+                self.query_one(other_selector).display = False
+            except Exception:
+                pass
+
+        panel.display = True
+
+        if hasattr(panel, "open_panel"):
+            panel.open_panel()
+        elif hasattr(panel, "refresh_data"):
+            panel.refresh_data()
+
+        self._position_panel(panel)
+        self.call_after_refresh(self._position_panel, panel)
+
+        if hasattr(panel, "focus_panel"):
+            panel.focus_panel()
+        else:
+            panel.focus()
+
+    def action_cycle_panel(self):
+        """Open the first panel, cycle forward, then close after the last."""
+        names = list(self.PANELS)
+
+        if not names:
+            return
+
+        current = None
+
+        for name, selector in self.PANELS.items():
+            try:
+                if self.query_one(selector).display:
+                    current = name
+                    break
+            except Exception:
+                pass
+
+        if current is None:
+            self.open_panel(names[0])
+            return
+
+        index = names.index(current)
+
+        if index + 1 >= len(names):
+            self.action_close_panel()
+            return
+
+        self.open_panel(names[index + 1])
+
+    def action_close_panel(self):
+        """Hide floating panels and return focus to the prompt."""
+        for selector in self.PANELS.values():
+            try:
+                self.query_one(selector).display = False
+            except Exception:
+                pass
+
+        self.query_one("#input").focus()
+
+    def _panel_is_visible(self) -> bool:
+        """Return True when any floating panel is displayed."""
+        for selector in self.PANELS.values():
+            try:
+                if self.query_one(selector).display:
+                    return True
+            except Exception:
+                pass
+
+        return False
+
+    def _refresh_overlay_subtitles(self):
+        """Refresh the shared item-count subtitle on every overlay panel."""
+        from .widgets.overlay import refresh_overlay_subtitles
+
+        refresh_overlay_subtitles(self)
+
+    def _position_panel(self, panel=None):
+        """Center the visible floating panel over the screen."""
+        try:
+            if panel is None:
+                for selector in self.PANELS.values():
+                    candidate = self.query_one(selector)
+                    if candidate.display:
+                        panel = candidate
+                        break
+
+            if panel is None:
+                panel = self.query_one("#background-commands-panel", BackgroundCommandsPanel)
+
+            width, height = panel.outer_size
+        except Exception:
+            return
+
+        if width <= 0 or height <= 0:
+            return
+
+        screen_width, screen_height = self.screen.size
+        x = max(0, (screen_width - width) // 2)
+        y = max(0, (screen_height - height) // 2)
+        panel.styles.offset = (x, y)
+
+    def action_scroll_panel_up(self):
+        """Scroll the floating status panels up one line."""
+        self._scroll_floating_panels(-1)
+
+    def action_scroll_panel_down(self):
+        """Scroll the floating status panels down one line."""
+        self._scroll_floating_panels(1)
+
+    def _scroll_floating_panels(self, offset: int):
+        """Scroll the floating status panels by a number of lines."""
+        try:
+            panels = self.query_one(FloatingPanels)
+            if not panels.visible:
+                return
+            panels.scroll_by(offset)
+        except Exception:
+            pass
 
     def action_noop(self):
         pass
@@ -1511,7 +1754,10 @@ class TUI(App):
             # reset foreground_uuid by the time we run here.
             agent_service = AgentService.get_instance(self.worker.coder)
             agent_service.foreground_uuid = None
-            primary = self.query_one("#output", OutputContainer)
+            try:
+                primary = self.query_one("#output", OutputContainer)
+            except NoMatches:
+                return
             primary.display = True
             self._refresh_footer()
 
@@ -1589,7 +1835,12 @@ class TUI(App):
         Delegates to the InputContainer itself, which queries AgentService
         via self.app to build the pill indicators.
         """
-        input_container = self.query_one("#input-container", InputContainer)
+        try:
+            input_container = self.query_one("#input-container", InputContainer)
+        except NoMatches:
+            # The DOM is already torn down when a notification arrives during
+            # shutdown; there is nothing left to sync.
+            return
         coder = self.worker.coder
         mode = getattr(coder, "edit_format", "code") or "code"
         input_container.update_mode(mode)
@@ -1641,10 +1892,35 @@ class TUI(App):
 
         return self.query_one("#output", OutputContainer)
 
+    def _get_binding_keys(self, type):
+        """Return all accepted key forms for use in a Textual binding string."""
+        keys = self.get_keys_for(type)
+        encoded = self._encode_keys(keys)
+
+        return keys if encoded == keys else f"{keys},{encoded}"
+
+    def _bind_key(self, type, action, description="", priority=True, show=True):
+        """Register a configured key binding on the app.
+
+        Args:
+            type: The key binding name in ``tui_config``.
+            action: The Textual action to invoke.
+            description: Short description for the binding.
+            priority: Check the binding before the focused widget.
+            show: Whether the binding is shown in the footer.
+        """
+        self._bindings.bind(
+            self._get_binding_keys(type),
+            action,
+            description=description,
+            show=show,
+            priority=priority,
+        )
+
     def _encode_keys(self, key):
         key = key.replace("shift+enter", "ctrl+j")
 
-        return key
+        return self._canonicalize_key_list(key)
 
     def _decode_keys(self, key):
         key = key.replace("ctrl+j", "shift+enter")
@@ -1653,14 +1929,34 @@ class TUI(App):
 
     def is_key_for(self, type, key):
         allowed_keys = self.tui_config["key_bindings"][type].split(",")
-        if key in allowed_keys:
-            return True
+        normalized_key = self._encode_keys(key)
+
+        for allowed_key in allowed_keys:
+            if normalized_key == self._encode_keys(allowed_key):
+                return True
 
         return False
 
     def get_keys_for(self, type):
         allowed_keys = self.tui_config["key_bindings"][type]
         return self._decode_keys(allowed_keys)
+
+    def _canonicalize_key_list(self, keys):
+        """Return comma-separated keys in Textual's canonical modifier order."""
+        return ",".join(self._canonicalize_key(key.strip()) for key in keys.split(","))
+
+    def _canonicalize_key(self, key):
+        """Return a key with modifiers ordered as Textual emits them."""
+        if "+" not in key:
+            return key
+
+        *modifiers, name = key.split("+")
+        if not modifiers or any(modifier not in MODIFIER_ORDER for modifier in modifiers):
+            return key
+
+        modifiers = sorted(set(modifiers), key=MODIFIER_ORDER.index)
+
+        return "+".join([*modifiers, name])
 
     def _do_quit(self):
         """Perform the actual quit after UI updates."""
@@ -1792,8 +2088,12 @@ class TUI(App):
     def _get_path_completions(self, prefix: str) -> tuple[list[str], set[str]]:
         """Get filesystem path completions relative to coder root.
 
-        Uses FileSystemService when available for efficient trie/trigram
-        lookups, with fallback to legacy filesystem iteration.
+        Prefixes that start with an explicit path indicator (``/``, ``./``,
+        ``../``, ``~/``, a drive letter, and their Windows variants) are
+        completed one directory layer at a time, so only a single directory is
+        read. Bare names, dotfiles and nested relative paths such as
+        ``src/lib`` use FileSystemService trie/ngram lookups with a filesystem
+        scan fallback.
 
         Returns:
             tuple[list[str], set[str]]: A tuple of (ordered_list, fast_lookup_set)
@@ -1801,6 +2101,11 @@ class TUI(App):
         """
         coder = AgentService.get_instance(self.worker.coder).foreground_coder
         root = Path(coder.root) if hasattr(coder, "root") else Path.cwd()
+
+        if self._is_path_like(prefix):
+            completions = directory_completions(prefix, root, hidden=None)
+
+            return completions, set(completions)
 
         # Try FileSystemService first for efficient lookups
         try:
@@ -1859,16 +2164,12 @@ class TUI(App):
         commands = self.worker.coder.commands
         active_coder = AgentService.get_instance(self.worker.coder).foreground_coder
 
-        # Only return early for non-commands ending with space
-        # For commands, we want to allow completion with empty string partial
-        if len(text) and text[-1] == " " and not text.startswith("/"):
+        # Commands and open quoted mentions may legitimately contain spaces
+        mention = find_at_mention(text)
+        if mention is None and text.endswith(" ") and not text.startswith("/"):
             return
-
-        if "@" in text:
-            # Symbol completion triggered by @
-            # Find the @ and get the prefix after it
-            at_index = text.rfind("@")
-            prefix = text[at_index + 1 :]
+        if mention is not None:
+            _, prefix, _ = mention
             suggestions = self._get_symbol_completions(prefix)
         elif text.startswith("/"):
             # Command completion
@@ -1928,9 +2229,18 @@ class TUI(App):
                 else:
                     # Use standard command completions (no file fallback)
                     try:
-                        cmd_completions = commands.get_completions(
-                            cmd_name, args=arg_prefix, coder=active_coder
-                        )
+                        if commands.uses_full_args_completion(cmd_name):
+                            # Nested-host commands receive the FULL text after
+                            # the command name so inner slash-command argument
+                            # completion works (e.g. "/queue /add <tab>").
+                            nested_text = text[len(cmd_name) :].lstrip()
+                            cmd_completions = commands.get_completions(
+                                cmd_name, args=nested_text, coder=active_coder
+                            )
+                        else:
+                            cmd_completions = commands.get_completions(
+                                cmd_name, args=arg_prefix, coder=active_coder
+                            )
                         if cmd_completions:
                             exempt_from_substring_matching = {
                                 "/model",
@@ -1964,52 +2274,45 @@ class TUI(App):
         """Calculate the new text after applying completion."""
         if current_text.startswith("/"):
             parts = current_text.rsplit(maxsplit=1)
+            commands = self.worker.coder.commands
+            host = current_text.split(maxsplit=1)[0]
+            is_nested_host = commands.uses_full_args_completion(host)
 
-            # Check if we have a command with trailing space
-            # This is when we want to insert argument completions after the space
-            if len(parts) == 1 and current_text.endswith(" "):
-                # Command with trailing space, insert completion after space
-                return current_text + completion
+            if is_nested_host and current_text.endswith(" "):
+                completed = current_text + completion
+            elif len(parts) == 1 and current_text.endswith(" "):
+                completed = current_text + completion
             elif len(parts) == 1:
-                # Replace entire command (command name completion)
-                # Only add space if command takes arguments
-                commands = self.worker.coder.commands
-                try:
-                    cmd_completions = commands.get_completions(completion)
-                    has_completions = cmd_completions is not None
-                except Exception as e:
-                    # Check if it's a CommandCompletionException
-                    if isinstance(e, CommandCompletionException):
-                        # For CommandCompletionException, treat it as having completions
-                        # so we add a space after the command
-                        has_completions = True
-                    else:
-                        # For other exceptions, assume no completions
-                        has_completions = False
-
-                if has_completions:
-                    return completion + " "
+                completed = completion.rstrip()
+            else:
+                if is_nested_host:
+                    prefix = current_text[: current_text.rfind(parts[-1])]
+                    completed = prefix + completion
                 else:
-                    return completion
-            else:
-                # Replace argument
-                return parts[0] + " " + completion
-        elif "@" in current_text:
-            # Replace from @ onwards with the symbol
-            at_index = current_text.rfind("@")
-            return current_text[:at_index] + completion + " "
+                    completed = parts[0] + " " + completion
         else:
-            # Replace last word with completion
-            words = current_text.rsplit(maxsplit=1)
-            if len(words) > 1:
-                return words[0] + " " + completion
+            mention = find_at_mention(current_text)
+            if mention is not None:
+                at_index, _, quoted = mention
+                if quoted:
+                    completed = f'{current_text[:at_index]}@"{completion}"'
+                else:
+                    completed = current_text[:at_index] + completion
             else:
-                return completion
+                # Replace last word with completion
+                words = current_text.rsplit(maxsplit=1)
+                if len(words) > 1:
+                    completed = words[0] + " " + completion
+                else:
+                    completed = completion
+
+        return completed if completed.endswith(" ") else completed + " "
 
     def on_input_area_completion_requested(self, message: InputArea.CompletionRequested):
         """Handle completion request - show or update completion bar."""
         input_area = self.query_one("#input", InputArea)
-        text = message.text
+        text = input_area.text
+        input_area._completion_prefix = text
         suggestions = self._get_suggestions(text)
 
         # Check if completion bar already exists
@@ -2034,7 +2337,8 @@ class TUI(App):
             # Update key hints with description for first suggestion
             if suggestions:
                 first_suggestion = suggestions[0]
-                self._update_key_hints_for_commands(first_suggestion, is_completion=True)
+                preview = self._get_completed_text(text, first_suggestion)
+                self._update_key_hints_for_commands(preview)
         else:
             # No suggestions - dismiss if active
             input_area.completion_active = False
@@ -2054,7 +2358,7 @@ class TUI(App):
                 new_text = self._get_completed_text(base_text, selected)
                 input_area.set_completion_preview(new_text)
                 # Update key hints with command description for selected completion
-                self._update_key_hints_for_commands(selected, is_completion=True)
+                self._update_key_hints_for_commands(new_text)
         except Exception:
             pass
 
@@ -2071,7 +2375,7 @@ class TUI(App):
                 new_text = self._get_completed_text(base_text, selected)
                 input_area.set_completion_preview(new_text)
                 # Update key hints with command description for selected completion
-                self._update_key_hints_for_commands(selected, is_completion=True)
+                self._update_key_hints_for_commands(new_text)
         except Exception:
             pass
 
@@ -2084,7 +2388,7 @@ class TUI(App):
             pass
         # Update key hints based on accepted completion
         input_area = self.query_one("#input", InputArea)
-        self._update_key_hints_for_commands(input_area.text, is_completion=False)
+        self._update_key_hints_for_commands(input_area.text)
 
     def on_input_area_completion_dismiss(self, message: InputArea.CompletionDismiss):
         """Handle Escape to dismiss completions."""
@@ -2096,7 +2400,7 @@ class TUI(App):
         except Exception:
             pass
         # Update key hints back to normal based on current input
-        self._update_key_hints_for_commands(input_area.text, is_completion=False)
+        self._update_key_hints_for_commands(input_area.text)
 
     def on_completion_bar_selected(self, message: CompletionBar.Selected):
         """Handle completion selection."""
@@ -2165,6 +2469,96 @@ class TUI(App):
         except Exception:
             pass
 
+    def _is_path_like(self, prefix: str) -> bool:
+        """Return True when *prefix* starts with an explicit path indicator.
+
+        Bare names, dotfiles (``.env``, ``.git/config``) and nested relative
+        paths (``src/lib``) deliberately return False so they keep using the
+        file index's prefix/ngram matching instead of being pinned to the
+        directory the name happens to contain.
+        """
+        if not prefix:
+            return False
+
+        if prefix.startswith(("/", "\\", "~/", "~\\", "./", ".\\", "../", "..\\")):
+            return True
+
+        if prefix in (".", "..", "~"):
+            return True
+
+        if len(prefix) >= 3 and prefix[1] == ":" and prefix[2] in "/\\":
+            return True
+
+        return False
+
+
+def patch_textual_kitty_alt_modifier():
+    """Restore the alt modifier for Kitty keys that report associated text.
+
+    Textual drops ``alt`` from the key name whenever a Kitty protocol sequence
+    includes the associated-text field. That makes bindings such as ``alt+v``
+    unreachable on terminals that enable the protocol (Windows Terminal,
+    WezTerm, kitty, ...). Re-add the modifier after Textual parses the sequence.
+    """
+    from functools import lru_cache
+
+    from textual import events
+
+    try:
+        from textual._xterm_parser import (
+            XTermParser,
+            _character_to_key,
+            _re_extended_key,
+        )
+    except ImportError:
+        return
+
+    if getattr(XTermParser, "_cecli_kitty_alt_patched", False):
+        return
+
+    original_parse = XTermParser._parse_extended_key
+
+    def parse_extended_key(self, sequence):
+        keys = original_parse(self, sequence)
+
+        if not keys:
+            return keys
+
+        match = _re_extended_key.fullmatch(sequence)
+
+        if match is None:
+            return keys
+
+        codes, _ = match.groups()
+        parts = codes.split(";")
+
+        if len(parts) < 3 or not parts[2]:
+            return keys
+
+        try:
+            modifier_bits = int(parts[1].split(":")[0]) - 1
+            base_char = chr(int(parts[0].split(":")[0]))
+        except (TypeError, ValueError):
+            return keys
+
+        if not modifier_bits & 2 or not base_char.isprintable() or base_char.isspace():
+            return keys
+
+        modifiers = ["shift"] if modifier_bits & 1 else []
+
+        for bit, modifier in enumerate(("alt", "ctrl", "super", "hyper", "meta"), 1):
+            if modifier_bits & (1 << bit):
+                modifiers.append(modifier)
+
+        modifiers.sort()
+        key = "+".join([*modifiers, _character_to_key(base_char)])
+        character = keys[0].character if len(keys) == 1 else None
+
+        return [events.Key(key, character)]
+
+    XTermParser._parse_extended_key = lru_cache(maxsize=1024)(parse_extended_key)
+    XTermParser._cecli_kitty_alt_patched = True
+
 
 def patch_color_name_to_rgb():
     """Inject Rich 256-color names into Textual's COLOR_NAME_TO_RGB dict.
@@ -2232,6 +2626,30 @@ def patch_textual_strip_render_with_cache():
     textual.strip.Strip.render_ansi = classmethod(cached_version)
 
 
+def patch_underline_render_without_track():
+    """Render tab underlines as a marker only, with no background track."""
+    from rich.style import Style
+    from rich.text import Text
+    from textual.renderables.bar import Bar
+    from textual.widgets._tabs import Underline
+
+    def render_without_track(self):
+        bar_style = self.get_component_rich_style("underline--bar")
+        start, end = self._highlight_range
+
+        if start == end == 0:
+            return Text(" " * self.size.width)
+
+        return Bar(
+            highlight_range=(start, end),
+            highlight_style=Style.from_color(bar_style.color),
+            background_style=Style(color="default"),
+        )
+
+    Underline.render = render_without_track
+
+
 # Execute the patches
 patch_color_name_to_rgb()
+patch_underline_render_without_track()
 # patch_textual_strip_render_with_cache()

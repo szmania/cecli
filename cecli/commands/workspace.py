@@ -100,6 +100,7 @@ class WorkspaceCommand(BaseCommand):
             )
 
             agent_service.foreground_uuid = info.coder.uuid
+            io.focus_agent(info.coder.uuid)
 
             if coder.tui and coder.tui():
                 tui = coder.tui()
@@ -149,6 +150,7 @@ class WorkspaceCommand(BaseCommand):
             )
 
             agent_service.foreground_uuid = info.coder.uuid
+            io.focus_agent(info.coder.uuid)
 
             if coder.tui and coder.tui():
                 tui = coder.tui()
@@ -171,33 +173,14 @@ class WorkspaceCommand(BaseCommand):
         """Browse the filesystem for folders matching the typed path prefix."""
         from pathlib import Path
 
-        path = Path(partial)
-        if partial.endswith("/"):
-            search_dir = path
-            name_prefix = ""
-        else:
-            search_dir = path.parent
-            name_prefix = path.name
+        from cecli.helpers.file_system import directory_completions
 
-        if not search_dir.is_dir():
-            return []
-
-        if search_dir == Path("."):
-            path_prefix = ""
-        else:
-            path_prefix = str(search_dir).rstrip("/") + "/"
-
-        folders: list[str] = []
-        try:
-            for entry in search_dir.iterdir():
-                if entry.is_dir():
-                    folders.append(path_prefix + entry.name + "/")
-        except (PermissionError, OSError):
-            return []
-
-        if name_prefix:
-            prefix_lower = name_prefix.lower()
-            folders = [f for f in folders if Path(f).name.lower().startswith(prefix_lower)]
+        folders = directory_completions(
+            partial,
+            Path.cwd(),
+            include_files=False,
+            match_prefix=True,
+        )
 
         return cls._rank_paths(partial, folders)
 

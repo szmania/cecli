@@ -1,0 +1,695 @@
+/* -------------------------------------------------------------------- cli */
+
+cli-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  user-select: none;
+  background: var(--surface-muted);
+}
+
+.cli-heading {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.cli-status {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cli-unread {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-a);
+  color: var(--on-accent);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.cli-actions {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.cli-action {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.cli-action:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.cli-fullscreen {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cli-fullscreen:hover,
+.cli-fullscreen[aria-pressed='true'] {
+  color: var(--text);
+  background: var(--surface);
+}
+
+.cli-fullscreen svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cli-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cli-chevron svg {
+  width: 14px;
+  height: 14px;
+  transition: transform 120ms ease;
+}
+
+.cli-panel[data-collapsed] .cli-chevron svg {
+  transform: rotate(-90deg);
+}
+
+.cli-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-panel[data-collapsed] .cli-body {
+  display: none;
+}
+
+.cli-tabstrip {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  scrollbar-width: thin;
+}
+
+.cli-tab {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  outline: none;
+}
+
+.cli-tab:hover {
+  background: var(--surface-muted);
+}
+
+.cli-tab[data-active='true'] {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.cli-tab:focus-visible,
+.cli-close:focus-visible,
+.cli-tab-new:focus-visible,
+.cli-action:focus-visible,
+.cli-stdin-send:focus-visible,
+.cli-stdin-secret:focus-visible {
+  outline: 2px solid var(--accent-a);
+  outline-offset: 1px;
+}
+
+.cli-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cli-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 1;
+}
+
+.cli-tab-badge[data-kind='running'] {
+  width: 7px;
+  min-width: 7px;
+  height: 7px;
+  background: var(--color-success);
+}
+
+.cli-tab-badge[data-kind='input'] {
+  background: var(--color-warning);
+  color: var(--on-accent);
+}
+
+.cli-tab-badge[data-kind='done'] {
+  color: var(--color-success);
+}
+
+.cli-tab-badge[data-kind='error'] {
+  background: var(--color-error);
+  color: var(--on-accent);
+}
+
+.cli-tab-badge[data-kind='unread'] {
+  padding: 0 4px;
+  background: var(--accent-a);
+  color: var(--on-accent);
+}
+
+.cli-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 1px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cli-close:hover {
+  background: var(--color-error);
+  color: var(--on-accent);
+}
+
+.cli-tab-new {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cli-tab-new:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.cli-panes {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-pane {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+cli-terminal-view,
+cli-log-view,
+cli-background-view {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-shell-host-slot {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-pane[hidden] {
+  display: none !important;
+}
+
+.cli-xterm-host {
+  flex: 1 1 auto;
+  min-height: 72px;
+  padding: 4px 2px 0 8px;
+  overflow: hidden;
+  background: var(--cli-surface);
+  color: var(--cli-text);
+}
+
+.cli-xterm-host .xterm {
+  height: 100%;
+}
+
+.cli-shell-wrap,
+.cli-bg-wrap {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-bg-pre {
+  flex: 1 1 auto;
+  min-height: 72px;
+  margin: 0;
+  padding: 6px 8px;
+  overflow: auto;
+  color: var(--cli-text);
+  background: var(--cli-surface);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cli-log-wrap {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cli-log {
+  flex: 1 1 auto;
+  min-height: 72px;
+  padding: 4px 8px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cli-log-line[data-level='error'] {
+  color: var(--color-error);
+}
+
+.cli-log-line[data-level='warning'],
+.cli-log-line[data-level='stderr'] {
+  color: var(--warning-text-accent);
+}
+
+.cli-log-line[data-level='info'] {
+  color: var(--text-muted);
+}
+
+.cli-jump {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 10px;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.cli-stdin {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+}
+
+.cli-stdin-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.cli-stdin-input {
+  flex: 1 1 auto;
+  min-height: 30px;
+  max-height: 96px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  resize: vertical;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.cli-stdin-input:disabled {
+  opacity: 0.55;
+}
+
+.cli-stdin-secret,
+.cli-stdin-send {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.cli-stdin-send:disabled,
+.cli-stdin-secret:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cli-stdin-meta {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-faint);
+  font-size: 9px;
+  letter-spacing: 0.02em;
+}
+
+.cli-note,
+.cli-notice {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.cli-notice {
+  color: var(--color-warning);
+}
+
+@media (max-width: 1180px) and (min-width: 941px) {
+  .cli-status {
+    max-width: 140px;
+  }
+
+  .cli-tab {
+    max-width: 130px;
+  }
+}
+
+/* Dark CLI surface so terminal output stays legible beside the light app shell. */
+.cli-panel {
+  background: var(--cli-bg);
+  color-scheme: dark;
+  color: var(--cli-text);
+  border-left: 1px solid var(--cli-border);
+}
+
+.cli-head {
+  background: var(--cli-elevated);
+  color: var(--cli-text);
+}
+
+.cli-heading,
+.cli-status,
+.cli-action,
+.cli-chevron,
+.cli-tab,
+.cli-close,
+.cli-tab-new {
+  color: var(--cli-muted);
+}
+
+.cli-action:hover,
+.cli-tab:hover,
+.cli-tab-new:hover {
+  background: var(--cli-hover);
+  color: var(--cli-text);
+}
+
+.cli-tab[data-active='true'] {
+  background: var(--cli-active);
+  color: var(--cli-text);
+}
+
+.cli-body,
+.cli-panes,
+.cli-pane {
+  background: var(--cli-bg);
+}
+
+.cli-tabstrip {
+  background: var(--cli-elevated);
+  border-bottom-color: var(--cli-border);
+}
+
+.cli-xterm-host,
+.cli-log,
+.cli-bg-pre {
+  background: var(--cli-surface);
+  color: var(--cli-text);
+}
+
+.cli-stdin {
+  background: var(--cli-bg);
+  border-top-color: var(--cli-border);
+}
+
+.cli-stdin-input {
+  border-radius: 4px;
+  background: var(--cli-surface);
+  color: var(--cli-text);
+  box-shadow: inset 0 0 0 1px var(--cli-border);
+}
+
+.cli-stdin-secret,
+.cli-stdin-send {
+  border-radius: 4px;
+  background: var(--cli-input);
+  color: var(--cli-muted);
+  box-shadow: inset 0 0 0 1px var(--cli-border);
+}
+
+.cli-stdin-meta,
+.cli-note {
+  color: var(--cli-faint);
+}
+
+.cli-notice {
+  color: var(--cli-warning);
+}
+
+.cli-jump {
+  background: var(--cli-input);
+  color: var(--cli-muted);
+  box-shadow: inset 0 0 0 1px var(--cli-border);
+}
+
+.cli-log-line[data-level='error'] {
+  color: var(--cli-error);
+}
+
+.cli-log-line[data-level='warning'],
+.cli-log-line[data-level='stderr'] {
+  color: var(--cli-warning);
+}
+
+.cli-log-line[data-level='info'] {
+  color: var(--cli-info);
+}
+
+.cli-stdin-input::placeholder {
+  color: var(--cli-placeholder);
+}
+
+/* The header stays light so it reads as part of the app chrome. */
+.cli-head {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.cli-head .cli-heading {
+  color: var(--text-muted);
+}
+
+.cli-head .cli-status {
+  color: var(--text-faint);
+}
+
+.cli-head .cli-action,
+.cli-head .cli-chevron {
+  color: var(--text-muted);
+}
+
+.cli-head .cli-action:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* STDIN composer: light header with actions above a plain input area. */
+.cli-stdin {
+  gap: 0;
+  padding: 0;
+}
+
+.cli-stdin-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.cli-stdin-heading {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.cli-stdin-status {
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cli-stdin-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.cli-stdin-actions .cli-stdin-secret,
+.cli-stdin-actions .cli-stdin-send {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 10px;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.cli-stdin-actions .cli-stdin-send:hover:not(:disabled),
+.cli-stdin-actions .cli-stdin-secret:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.cli-stdin-body {
+  display: flex;
+  padding: 6px 8px 8px;
+}
+
+.cli-stdin-input {
+  width: 100%;
+  min-height: 64px;
+  max-height: 180px;
+}
+
+/* The STDIN header belongs to the dark terminal surface, unlike TERMINAL's chrome bar. */
+.cli-stdin-head {
+  border-bottom-color: var(--cli-border);
+  background: var(--cli-elevated);
+  color: var(--cli-text);
+}
+
+.cli-stdin-heading {
+  color: var(--cli-muted);
+}
+
+.cli-stdin-status {
+  color: var(--cli-faint);
+}
+
+.cli-stdin-actions .cli-stdin-secret,
+.cli-stdin-actions .cli-stdin-send {
+  background: var(--cli-input);
+  color: var(--cli-muted);
+  box-shadow: inset 0 0 0 1px var(--cli-border);
+}
+
+.cli-stdin-actions .cli-stdin-send:hover:not(:disabled),
+.cli-stdin-actions .cli-stdin-secret:hover:not(:disabled) {
+  color: var(--cli-text);
+}

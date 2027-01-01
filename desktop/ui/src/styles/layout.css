@@ -1,0 +1,186 @@
+/* ----------------------------------------------------------------- layout */
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100dvh;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.workspace-shell {
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.chat-panel {
+  flex: 0 1 720px;
+  margin-inline: auto;
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workspace-shell[data-sidebar-collapsed='true'] .session-sidebar,
+.workspace-shell[data-chat-collapsed='true'] .chat-panel,
+.workspace-shell[data-workbench-collapsed='true'] .workbench-panel {
+  display: none;
+}
+
+.workspace-shell[data-fullscreen-pane='browser'] .session-sidebar,
+.workspace-shell[data-fullscreen-pane='cli'] .session-sidebar,
+.workspace-shell[data-fullscreen-pane='browser'] .chat-panel,
+.workspace-shell[data-fullscreen-pane='cli'] .chat-panel {
+  display: none;
+}
+
+.workspace-shell[data-fullscreen-pane='browser'] .workbench-panel,
+.workspace-shell[data-fullscreen-pane='cli'] .workbench-panel {
+  flex: 1 1 100%;
+  min-width: 0;
+  border-left: 0;
+}
+
+.workspace-shell[data-workbench-collapsed='true'] .chat-panel {
+  flex: 1 1 0;
+  max-width: 960px;
+}
+
+.workspace-shell[data-workbench-collapsed='true'] .transcript-frame,
+.workspace-shell[data-workbench-collapsed='true'] .transcript,
+.workspace-shell[data-workbench-collapsed='true'] .msg,
+.workspace-shell[data-workbench-collapsed='true'] .permission-region,
+.workspace-shell[data-workbench-collapsed='true'] .permission-card,
+.workspace-shell[data-workbench-collapsed='true'] .composer-dock {
+  max-width: 960px;
+}
+
+@media (max-width: 940px) {
+  .workspace-shell[data-chat-collapsed='true'] .chat-panel {
+    display: flex;
+  }
+}
+
+@media (max-width: 940px) {
+  .workspace-shell[data-sidebar-collapsed='true'] .session-sidebar {
+    display: flex;
+  }
+}
+
+.composer-dock {
+  width: 100%;
+  max-width: 820px;
+  margin: 0;
+  padding: 0 20px 14px;
+}
+
+/* ------------------------------------------------------------ lit hosts */
+
+cecli-app,
+session-sidebar,
+agent-strip,
+app-backdrop,
+app-header,
+control-strip,
+toast-stack,
+workbench-panel,
+user-message,
+context-message,
+assistant-turn {
+  display: contents;
+}
+
+transcript-view,
+brand-logo,
+markdown-view,
+thought-block,
+tool-card,
+plan-card,
+permission-region,
+permission-card,
+composer-bar,
+empty-state,
+config-picker,
+usage-meter,
+log-drawer {
+  display: block;
+  min-width: 0;
+}
+
+transcript-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+markdown-view,
+thought-block,
+tool-card,
+plan-card {
+  width: 100%;
+}
+
+cli-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Floating composer: overlays the transcript so the scrollbar reaches the panel bottom. */
+.chat-dock {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+}
+
+/* Fade transcript content out behind the floating dock. */
+.chat-dock::before {
+  position: absolute;
+  /* Exempt the transcript scrollbar from the fade so it stays visible. */
+  right: 12px;
+  bottom: 0;
+  left: 0;
+  z-index: -1;
+  height: calc(100% + 72px);
+  background: linear-gradient(
+    to top,
+    var(--backdrop) 0,
+    var(--backdrop) calc(100% - 72px),
+    transparent 100%
+  );
+  content: '';
+  pointer-events: none;
+}
+
+.chat-dock > * {
+  pointer-events: none;
+}
+
+/* Popovers in the composer and control strip must paint above the transcript dock. */
+.chat-dock:has(composer-bar:hover),
+.chat-dock:has(control-strip:hover),
+.chat-dock:has(.modal-backdrop) {
+  z-index: 8;
+}
+
+/* Re-enable input only on the visible controls so the scrollbar stays draggable. */
+.chat-dock > .composer-dock > *,
+.chat-dock > permission-region .permission-card {
+  pointer-events: auto;
+}

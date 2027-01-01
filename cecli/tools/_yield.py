@@ -1,6 +1,7 @@
 import asyncio
 import logging
 
+from cecli.helpers import coroutines
 from cecli.helpers.threading import ThreadSafeEvent
 from cecli.tools.utils.base_tool import BaseTool
 from cecli.tools.utils.helpers import ToolError
@@ -19,8 +20,7 @@ class Tool(BaseTool):
         "function": {
             "name": "Yield",
             "description": (
-                "Yield control to subagents, to await their results or back to the user,"
-                " indicating all sub-goals are complete."
+                "Yield control to sub-agents (await results) or back to the user when done."
             ),
             "parameters": {
                 "type": "object",
@@ -28,22 +28,15 @@ class Tool(BaseTool):
                     "summary": {
                         "type": "string",
                         "description": (
-                            "Optional summary of what was accomplished. "
-                            "When called by a sub-agent, this summary is captured "
-                            "and returned to the parent agent."
+                            "Detailed account, returned to parent when called by a sub-agent."
                         ),
                     },
                     "wait": {
                         "type": "integer",
-                        "description": (
-                            "Optional time in seconds (between 15 and 300, default 60) to wait "
-                            "before returning. When provided, the tool simply sleeps "
-                            "for the specified duration and returns, "
-                            "allowing for other tasks to proceed."
-                        ),
+                        "default": 60,
+                        "description": "(Optional) Sleep seconds (15-300) before continuing.",
                     },
                 },
-                "required": [],
             },
         },
     }
@@ -63,7 +56,7 @@ class Tool(BaseTool):
 
         if coder:
             wait = kwargs.get("wait")
-            if wait is not None and wait != "":
+            if wait is not None and wait != "" and cls._has_active_work(coder):
                 if isinstance(wait, bool):
                     wait_seconds = 60
                 else:
@@ -110,6 +103,7 @@ class Tool(BaseTool):
                     info.generate_task
                     for info in children
                     if not info.independent
+                    and not info.detached
                     and info.generate_task is not None
                     and not info.generate_task.done()
                 ]
@@ -152,7 +146,8 @@ class Tool(BaseTool):
                         # Retrieve exceptions from completed sub-agent tasks so they
                         # are not silently lost.
                         for t in done:
-                            if t is not interrupt_task:
+                            # A cancelled sub-agent has no exception, and asking raises
+                            if t is not interrupt_task and not t.cancelled():
                                 exc = t.exception()
                                 if exc:
                                     logger.warning("Sub-agent task raised an exception: %s", exc)
@@ -167,7 +162,9 @@ class Tool(BaseTool):
 
                     # Wait for non-independent child agents to reach a terminal status
                     children = agent_service.get_children(coder)
-                    non_independent_children = [info for info in children if not info.independent]
+                    non_independent_children = [
+                        info for info in children if not info.independent and not info.detached
+                    ]
 
                     if non_independent_children:
                         interrupt_event = coder.interrupt_event
@@ -182,8 +179,12 @@ class Tool(BaseTool):
                                 info
                                 for info in refreshed_children
                                 if not info.independent
+                                and not info.detached
                                 and info.status
-                                not in (SubAgentStatus.FINISHED, SubAgentStatus.ERROR)
+                                not in (
+                                    SubAgentStatus.FINISHED,
+                                    SubAgentStatus.ERROR,
+                                )
                             ]
 
                             if not non_dependent_active:
@@ -208,7 +209,6 @@ class Tool(BaseTool):
                             except asyncio.CancelledError:
                                 pass
 
-                    await agent_service.reap_all_finished_agents(parent=coder)
                     # Don't mark as finished — the coder should review sub-agent
                     # outputs and decide how to proceed
                     response.append_result(
@@ -219,12 +219,21 @@ class Tool(BaseTool):
             except Exception as e:
                 logger.warning("Error awaiting child sub-agents before yield: %s", e)
 
-            # Reap all finished sub-agents with auto_reap enabled
-            try:
-                service = AgentService.get_instance(coder)
-                await service.reap_all_finished_agents(parent=service.get_parent(coder))
-            except Exception:
-                logger.warning("Failed to reap finished sub-agents", exc_info=True)
+            # Creator agents may have changed extensions on disk; reload them so
+            # the new skills, hooks, workflows, tools, commands, and servers are
+            # available to the rest of the session immediately.
+            if coder.edit_format == "subagent":
+                try:
+                    agent_service = AgentService.get_instance(coder)
+                    if agent_service.get_agent_name(coder) == "creator":
+                        from cecli.helpers.creator.utils import (
+                            reload_creator_extensions,
+                        )
+
+                        for message in await reload_creator_extensions(coder):
+                            coder.io.tool_output(message, type="tool-result")
+                except Exception as e:
+                    logger.warning("Failed to reload creator extensions: %s", e)
 
             coder.agent_finished = True
 
@@ -242,7 +251,7 @@ class Tool(BaseTool):
                 if agent_service.get_agent_name(coder) != "memorizer":
                     from cecli.helpers.memory.utils import invoke_memorizer
 
-                    asyncio.create_task(
+                    coroutines.fire_and_forget(
                         invoke_memorizer(coder, additional_context=f"Yield summary: {summary}")
                     )
             parent_uuid = coder.parent_uuid
@@ -301,3 +310,31 @@ class Tool(BaseTool):
             coder.io.tool_output("")
 
         tool_footer(coder=coder, tool_response=tool_response, params=params)
+
+    @classmethod
+    def _has_active_work(cls, coder):
+        """Return True when a running background command or sub-agent can be awaited."""
+        from cecli.helpers.agents.service import AgentService
+        from cecli.helpers.background_commands import BackgroundCommandManager
+
+        try:
+            background_commands = BackgroundCommandManager.list_background_commands()
+        except Exception:
+            background_commands = {}
+
+        if any(info.get("running", False) for info in background_commands.values()):
+            return True
+
+        try:
+            agent_service = AgentService.get_instance(coder)
+            children = agent_service.get_children(coder)
+        except Exception:
+            return False
+
+        return any(
+            not info.independent
+            and not info.detached
+            and info.generate_task is not None
+            and not info.generate_task.done()
+            for info in children
+        )

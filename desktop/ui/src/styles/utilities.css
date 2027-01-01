@@ -1,0 +1,139 @@
+/* --------------------------------------------------------------- jump pill */
+
+.jump-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 122px;
+  z-index: 3;
+  padding: 7px 13px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--inverse-text);
+  background: var(--inverse-bg);
+  box-shadow: var(--shadow-toast);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transform: translateX(-50%);
+  animation: rise 0.2s ease;
+}
+
+.jump-pill:hover {
+  background: var(--inverse-bg-hover);
+}
+
+/* ------------------------------------------------------------------- logs */
+
+.logs {
+  position: relative;
+  display: inline-flex;
+}
+
+.logs summary {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--text-muted);
+  list-style: none;
+  cursor: pointer;
+}
+
+.logs summary::-webkit-details-marker {
+  display: none;
+}
+
+.logs summary:hover,
+.logs[open] summary {
+  color: var(--text);
+  background: var(--surface-muted);
+}
+
+.logs-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.logs-count {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 11px;
+  padding: 0 3px;
+  border-radius: 999px;
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.logs[open] .logs-count {
+  background: var(--accent-tint);
+  color: var(--accent-a);
+}
+
+.logs-body {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 20;
+  width: min(560px, calc(100vw - 32px));
+  max-height: 260px;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  border-radius: 14px;
+  color: var(--text-dim);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border), var(--shadow-popover);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+/* ----------------------------------------------------------------- toasts */
+
+.toasts {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast-item {
+  --toast-accent: var(--accent-a);
+  padding: 11px 14px 11px 17px;
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: inset 3px 0 0 var(--toast-accent), inset 0 0 0 1px var(--border), var(--shadow-raised);
+  font-size: 12.6px;
+  line-height: 1.5;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.toast-item.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast-item--error {
+  --toast-accent: var(--danger);
+}
+
+.toast-item--info {
+  --toast-accent: var(--accent-c);
+}

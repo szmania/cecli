@@ -7,10 +7,11 @@ from typing import Any, Dict, List
 
 import xxhash
 
-from cecli.utils import is_image_file
+from cecli.utils import classify_media_file
 
 from .service import ConversationService
 from .tags import DEFAULT_TAG_PRIORITY, MessageTag
+from .wrapper import is_harness_message, wrap_context
 
 
 class ConversationChunks:
@@ -308,23 +309,24 @@ class ConversationChunks:
             editable_rel_files = sorted([coder.get_rel_fname(f) for f in coder.abs_fnames])
 
         # Format reminder content
-        reminder_lines = ['<context name="file_list">']
+        reminder_lines = []
         if readonly_rel_files:
             reminder_lines.append("Read-only files:")
             for f in readonly_rel_files:
                 reminder_lines.append(f"  - {f}")
 
         if editable_rel_files:
-            if len(reminder_lines) > 1:  # Add separator if we already have readonly files
+            if reminder_lines:  # Add separator if we already have readonly files
                 reminder_lines.append("")
             reminder_lines.append("Editable files:")
             for f in editable_rel_files:
                 reminder_lines.append(f"  - {f}")
 
         use_reminders = getattr(coder.args, "use_reminders", True)
-        if use_reminders and len(reminder_lines) > 1:  # Only add reminder if there are files
-            reminder_lines.append("</context>\n")
-            reminder_content = "\n".join(reminder_lines)
+        if use_reminders and reminder_lines:  # Only add reminder if there are files
+            reminder_content = (
+                wrap_context("file_list", "\n".join(reminder_lines), from_source=None) + "\n"
+            )
             ConversationService.get_manager(coder).add_message(
                 message_dict={
                     "role": "user",
@@ -532,7 +534,7 @@ class ConversationChunks:
             # Create user message
             user_msg = {
                 "role": "user",
-                "content": f"Rules defined in {rel_fname}:\n\n{content}",
+                "content": wrap_context("user_rules", content, source=rel_fname),
             }
 
             # Add to ConversationManager with RULES tag
@@ -561,7 +563,7 @@ class ConversationChunks:
 
         # Separate image files from regular files
         regular_files = []
-        image_files = []
+        media_files = []
 
         # Collect all read-only files (including stubs)
         all_readonly_files = []
@@ -571,8 +573,8 @@ class ConversationChunks:
             all_readonly_files.extend(coder.abs_read_only_stubs_fnames)
 
         for fname in all_readonly_files:
-            if is_image_file(fname):
-                image_files.append(fname)
+            if classify_media_file(fname):
+                media_files.append(fname)
             else:
                 regular_files.append(fname)
 
@@ -622,19 +624,19 @@ class ConversationChunks:
             if ConversationService.get_files(coder).has_file_changed(fname):
                 ConversationService.get_files(coder).update_file_diff(fname)
 
-        # Handle image files using coder.get_images_message()
-        if image_files:
-            image_messages = coder.get_images_message(image_files)
-            for img_msg in image_messages:
-                # Add individual image message to result
-                messages.append(img_msg)
+        # Handle non-text files using coder.get_media_messages()
+        if media_files:
+            media_messages = coder.get_media_messages(media_files)
+            for media_msg in media_messages:
+                # Add individual media message to result
+                messages.append(media_msg)
 
-                # Get the file name from the message (stored in image_file key)
-                fname = img_msg.get("image_file")
+                # Get the file name from the message (stored in media_file key)
+                fname = media_msg.get("media_file") or media_msg.get("image_file")
                 if fname:
                     # Add to ConversationManager with individual file hash key
                     ConversationService.get_manager(coder).add_message(
-                        message_dict=img_msg,
+                        message_dict=media_msg,
                         tag=MessageTag.READONLY_FILES,
                         hash_key=("image_user", fname),
                     )
@@ -657,12 +659,12 @@ class ConversationChunks:
 
         # First, handle regular (non-image) files
         regular_files = []
-        image_files = []
+        media_files = []
 
         # Separate image files from regular files
         for fname in coder.abs_fnames:
-            if is_image_file(fname):
-                image_files.append(fname)
+            if classify_media_file(fname):
+                media_files.append(fname)
             else:
                 regular_files.append(fname)
 
@@ -714,19 +716,19 @@ class ConversationChunks:
             if ConversationService.get_files(coder).has_file_changed(fname):
                 ConversationService.get_files(coder).update_file_diff(fname)
 
-        # Handle image files using coder.get_images_message()
-        if image_files:
-            image_messages = coder.get_images_message(image_files)
-            for img_msg in image_messages:
-                # Add individual image message to result
-                result["chat_files"].append(img_msg)
+        # Handle non-text files using coder.get_media_messages()
+        if media_files:
+            media_messages = coder.get_media_messages(media_files)
+            for media_msg in media_messages:
+                # Add individual media message to result
+                result["chat_files"].append(media_msg)
 
-                # Get the file name from the message (stored in image_file key)
-                fname = img_msg.get("image_file")
+                # Get the file name from the message (stored in media_file key)
+                fname = media_msg.get("media_file") or media_msg.get("image_file")
                 if fname:
                     # Add to ConversationManager with individual file hash key
                     ConversationService.get_manager(coder).add_message(
-                        message_dict=img_msg,
+                        message_dict=media_msg,
                         tag=MessageTag.CHAT_FILES,
                         hash_key=("image_user", fname),
                     )
@@ -772,6 +774,15 @@ class ConversationChunks:
                 hash_key=("file_context_user", file_path, content_hash),
             )
 
+    def notify_file_edited(self, file_path: str) -> None:
+        """Invalidate cached ReadFile ranges for a file changed by a tool."""
+
+        coder = self.get_coder()
+        if not coder:
+            return
+
+        ConversationService.get_files(coder).invalidate_file_context(file_path)
+
     def reset(self) -> None:
         """
         Reset the entire conversation system to initial state.
@@ -780,18 +791,19 @@ class ConversationChunks:
         ConversationService.get_manager(coder).reset()
         if coder:
             ConversationService.get_files(coder).reset()
+        ConversationService.get_manager(coder).reset()
+        if coder:
+            ConversationService.get_files(coder).reset()
 
     def add_static_context_blocks(self) -> None:
         """
         Add static context blocks to conversation (priority 50).
 
-        Static blocks include: environment_info, directory_structure, skills, servers, sub_agents
+        Static blocks include: environment_info, browser_automation, app_automation,
+        directory_structure, skills, servers, sub_agents
         """
         coder = self.get_coder()
         if not coder:
-            return
-
-        if not hasattr(coder, "use_enhanced_context") or not coder.use_enhanced_context:
             return
 
         # Ensure tokens are calculated
@@ -805,10 +817,22 @@ class ConversationChunks:
                 block = coder.get_cached_context_block("environment_info")
                 if block:
                     message_blocks["environment_info"] = block
+            if "browser_automation" in coder.allowed_context_blocks:
+                block = coder.get_cached_context_block("browser_automation")
+                if block:
+                    message_blocks["browser_automation"] = block
+            if "app_automation" in coder.allowed_context_blocks:
+                block = coder.get_cached_context_block("app_automation")
+                if block:
+                    message_blocks["app_automation"] = block
             if "directory_structure" in coder.allowed_context_blocks:
                 block = coder.get_cached_context_block("directory_structure")
                 if block:
                     message_blocks["directory_structure"] = block
+            if "creator_requirements" in coder.allowed_context_blocks:
+                block = coder.get_cached_context_block("creator_requirements")
+                if block:
+                    message_blocks["creator_requirements"] = block
             if "sub_agents" in coder.allowed_context_blocks:
                 block = coder._generate_context_block("sub_agents")
                 if block:
@@ -843,9 +867,6 @@ class ConversationChunks:
         """
         coder = self.get_coder()
         if not coder:
-            return
-
-        if not hasattr(coder, "use_enhanced_context") or not coder.use_enhanced_context:
             return
 
         # Ensure tokens are calculated
@@ -893,9 +914,6 @@ class ConversationChunks:
         if not skills_manager:
             return
 
-        if not hasattr(coder, "use_enhanced_context") or not coder.use_enhanced_context:
-            return
-
         loaded_skills = getattr(skills_manager, "_loaded_skills", set())
 
         # Prune messages for skills that are no longer loaded.
@@ -936,9 +954,6 @@ class ConversationChunks:
         """
         coder = self.get_coder()
         if not coder:
-            return
-
-        if not hasattr(coder, "use_enhanced_context") or not coder.use_enhanced_context:
             return
 
         if self._cancel_post_message_injections():
@@ -1000,9 +1015,6 @@ class ConversationChunks:
         if not coder:
             return
 
-        if not hasattr(coder, "use_enhanced_context") or not coder.use_enhanced_context:
-            return
-
         if not hasattr(coder, "get_background_command_output"):
             return
 
@@ -1046,9 +1058,6 @@ class ConversationChunks:
         if not coder:
             return
 
-        if not hasattr(coder, "use_enhanced_context") or not coder.use_enhanced_context:
-            return
-
         if not hasattr(coder, "get_sub_agent_states"):
             return
 
@@ -1074,6 +1083,51 @@ class ConversationChunks:
             ],  # Inject on change in normal message sequence
             hash_key=("sub_agent_states", str(time.monotonic_ns())),
         )
+
+    def retrieve_creator_docs(self, coder, query, n_results=8) -> list:
+        """Retrieve documentation chunks, degrading to keyword search if needed."""
+        try:
+            from cecli.help import Help, keyword_retrieve
+
+            try:
+                help_instance = Help(coder=coder)
+                docs = help_instance.retrieve(query, n_results=n_results)
+            except Exception:
+                docs = []
+
+            if docs:
+                return docs
+
+            return keyword_retrieve(query, n_results=n_results)
+        except Exception:
+            return []
+
+    def retrieve_creator_doc_addresses(self, coder, query, n_results=5) -> dict:
+        """Return feed-back-able docs addresses ranked by query-term coverage."""
+        try:
+            from cecli.help import rank_doc_addresses
+
+            return rank_doc_addresses(query, max_results=n_results)
+        except Exception:
+            return dict(addresses=[], total=0, query=query)
+
+    def retrieve_creator_doc_navigation(self, coder, query, n_files=5, n_sections=10) -> dict:
+        """Return files and heading sections ranked by query-term coverage."""
+        try:
+            from cecli.help import navigate_docs
+
+            return navigate_docs(query, n_files=n_files, n_sections=n_sections)
+        except Exception:
+            return dict(files=[], sections=[])
+
+    def retrieve_creator_doc(self, coder, path, n_results=20) -> dict:
+        """Return a whole doc file, or matching paths for a directory or glob."""
+        try:
+            from cecli.help import get_doc
+
+            return get_doc(path, max_results=n_results)
+        except Exception:
+            return dict(file=None, files=[], dirs=[], suggestions=[], total=0, path="")
 
     def defer_removal(self, file_path: str):
         self._deferred_removals.add(file_path)
@@ -1189,35 +1243,37 @@ class ConversationChunks:
 
         tool_list_json = json.dumps(tool_descriptions, indent=2)
 
-        inline_tool_instructions = (
-            '<context name="tool_list">\n'
-            "You are in copy/paste mode. Since the LLM API transport is unavailable, "
-            "you MUST embed tool calls directly in your response content using one of the "
-            "following formats. The system will parse these out and execute them.\n\n"
-            "Available tools:\n"
-            f"{tool_list_json}\n\n"
-            "TOOL CALLING FORMATS (use any of these):\n\n"
-            "1. XML Function Format:\n"
-            "   <function=ToolName>\n"
-            "   <parameter=param_name>param_value_json</parameter>\n"
-            "   </function>\n\n"
-            "   Example:\n"
-            "   <function=Local--ReadFile>\n"
-            '   <parameter=read>[{"file_path": "example.py", "range_start": "def hello",'
-            ' "range_end": "def goodbye"}]</parameter>\n'
-            "   </function>\n\n"
-            "2. JSON Tool-Call Format:\n"
-            '   Embed a JSON object with "name" and "arguments" keys.\n\n'
-            "   Example:\n"
-            '   {"name": "Local--ReadFile", "arguments": {"read": [{"file_path": "example.py",'
-            ' "range_start": "class A", "range_end": "class Z"}]}}\n\n'
-            "3. Bracket Format:\n"
-            "   [ToolName(key1=value1, key2=value2)]\n\n"
-            "   Example:\n"
-            '   [Local--ReadFile(read=[{"file_path": "example.py", "range_start": "class A"}])]\n\n'
-            "IMPORTANT: Use the FULL prefixed tool name "
-            '(e.g., "Local--ReadFile" not just "ReadFile").\n'
-            "</context>"
+        inline_tool_instructions = wrap_context(
+            "tool_list",
+            (
+                "You are in copy/paste mode. Since the LLM API transport is unavailable, "
+                "you MUST embed tool calls directly in your response content using one of the "
+                "following formats. The system will parse these out and execute them.\n\n"
+                "Available tools:\n"
+                f"{tool_list_json}\n\n"
+                "TOOL CALLING FORMATS (use any of these):\n\n"
+                "1. XML Function Format:\n"
+                "   <function=ToolName>\n"
+                "   <parameter=param_name>param_value_json</parameter>\n"
+                "   </function>\n\n"
+                "   Example:\n"
+                "   <function=Local--ReadFile>\n"
+                '   <parameter=read>[{"file_path": "example.py", "range_start": "def hello",'
+                ' "range_end": "def goodbye"}]</parameter>\n'
+                "   </function>\n\n"
+                "2. JSON Tool-Call Format:\n"
+                '   Embed a JSON object with "name" and "arguments" keys.\n\n'
+                "   Example:\n"
+                '   {"name": "Local--ReadFile", "arguments": {"read": [{"file_path": "example.py",'
+                ' "range_start": "class A", "range_end": "class Z"}]}}\n\n'
+                "3. Bracket Format:\n"
+                "   [ToolName(key1=value1, key2=value2)]\n\n"
+                "   Example:\n"
+                '   [Local--ReadFile(read=[{"file_path": "example.py", "range_start": "class A"}])]\n\n'
+                "IMPORTANT: Use the FULL prefixed tool name "
+                '(e.g., "Local--ReadFile" not just "ReadFile").'
+            ),
+            from_source=None,
         )
 
         ConversationService.get_manager(coder).add_message(
@@ -1232,7 +1288,7 @@ class ConversationChunks:
         If the string is a critical_reminders block, shuffle all bulleted points
         to prevent the model from developing 'boilerplate blindness.'
         """
-        if not content.strip().startswith('<context name="critical_reminders">'):
+        if not is_harness_message(content, "critical_reminders"):
             return content
 
         lines = content.splitlines()

@@ -108,7 +108,7 @@ Below is a sample `.env` file, which you can also [download from GitHub](https:/
 ## Timeout in seconds for API calls (default: None)
 #CECLI_TIMEOUT=
 
-## Specify what edit format the LLM should use (default depends on model)
+## Specify what edit format the LLM should use (default: agent)
 #CECLI_EDIT_FORMAT=
 
 ## Use architect edit format for the main chat
@@ -135,14 +135,6 @@ Below is a sample `.env` file, which you can also [download from GitHub](https:/
 ## Soft limit on tokens for chat history, after which summarization begins. If unspecified, defaults to the model's max_chat_history_tokens.
 #CECLI_MAX_CHAT_HISTORY_TOKENS=
 
-#################
-# Cache settings:
-
-## Enable caching of prompts (default: False)
-#CECLI_CACHE_PROMPTS=false
-
-## Number of times to ping at 5min intervals to keep prompt cache warm (default: 0)
-#CECLI_CACHE_KEEPALIVE_PINGS=false
 
 ###################
 # Repomap settings:
@@ -150,8 +142,8 @@ Below is a sample `.env` file, which you can also [download from GitHub](https:/
 ## Suggested number of tokens to use for repo map, use 0 to disable
 #CECLI_MAP_TOKENS=
 
-## Control how often the repo map is refreshed. Options: auto, always, files, manual (default: auto)
-#CECLI_MAP_REFRESH=auto
+## Control how often the repo map is refreshed. Options: auto, always, files, manual (default: files)
+#CECLI_MAP_REFRESH=files
 
 ## Multiplier for map tokens when no files are specified (default: 2)
 #CECLI_MAP_MULTIPLIER_NO_FILES=true
@@ -378,8 +370,8 @@ Below is a sample `.env` file, which you can also [download from GitHub](https:/
 #################
 # Other settings:
 
-## Never prompt for or attempt to install Playwright for web scraping (default: False).
-#CECLI_DISABLE_PLAYWRIGHT=false
+## Specify browser-harness configuration as a JSON/YAML string or file path
+#CECLI_BROWSER=
 
 ## specify a file to edit (can be used multiple times)
 #CECLI_FILE=

@@ -13,6 +13,35 @@ from pathlib import Path
 from cecli.dump import dump  # noqa: F401
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp", ".pdf"}
+AUDIO_EXTENSIONS = {
+    ".wav",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".ogg",
+    ".opus",
+    ".flac",
+    ".aiff",
+    ".aif",
+    ".amr",
+    ".wma",
+    ".pcm",
+}
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".m4v",
+    ".mov",
+    ".webm",
+    ".avi",
+    ".mkv",
+    ".flv",
+    ".wmv",
+    ".mpeg",
+    ".mpg",
+    ".3gp",
+    ".ogv",
+}
+DOCUMENT_EXTENSIONS = {".pdf"}
 
 
 def expand_glob_patterns(patterns):
@@ -172,10 +201,66 @@ def is_image_file(file_name):
     return any(file_name.endswith(ext) for ext in IMAGE_EXTENSIONS)
 
 
+def classify_media_file(file_name):
+    """Return the canonical media kind for a path, or None for text files.
+
+    ``.pdf`` stays in :data:`IMAGE_EXTENSIONS` for legacy ``is_image_file``
+    callers, but is classified as a ``file`` input here.
+    """
+    extension = os.path.splitext(str(file_name).lower())[1]
+
+    if extension in DOCUMENT_EXTENSIONS:
+        return "file"
+
+    if extension in IMAGE_EXTENSIONS:
+        return "image"
+
+    if extension in AUDIO_EXTENSIONS:
+        return "audio"
+
+    if extension in VIDEO_EXTENSIONS:
+        return "video"
+
+    return None
+
+
+def is_audio_file(file_name):
+    """Check whether a path has a supported audio extension."""
+    return classify_media_file(file_name) == "audio"
+
+
+def is_video_file(file_name):
+    """Check whether a path has a supported video extension."""
+    return classify_media_file(file_name) == "video"
+
+
+def is_document_file(file_name):
+    """Check whether a path is a document input (currently PDF)."""
+    return classify_media_file(file_name) == "file"
+
+
+def is_media_file(file_name):
+    """Check whether a path is any non-text media input."""
+    return classify_media_file(file_name) is not None
+
+
 def safe_abs_path(res):
     "Gives an abs path, which safely returns a full (not 8.3) windows path"
     res = Path(res).resolve()
     return str(res)
+
+
+def safe_relpath(path, start=None):
+    """Return ``os.path.relpath(path, start)``, falling back to *path* on cross-drive.
+
+    On Windows, ``os.path.relpath`` raises ``ValueError`` when *path* and *start*
+    (or the implicit CWD) are on different drives. Keep the absolute path in that
+    case instead of crashing.
+    """
+    try:
+        return os.path.relpath(path, start)
+    except ValueError:
+        return str(path)
 
 
 def format_content(role, content):
@@ -306,7 +391,7 @@ def get_self_upgrade_command():
         return ["pipx", "upgrade", "cecli-dev"]
 
     if _is_uv_tool_env():
-        return ["uv", "tool", "upgrade", "cecli-dev"]
+        return ["uv", "tool", "upgrade", "--native-tls", "cecli-dev"]
 
     return get_pip_install(["cecli-dev"])
 
@@ -402,14 +487,14 @@ def find_common_root(abs_fnames):
             return safe_abs_path(os.path.dirname(list(abs_fnames)[0]))
         elif abs_fnames:
             return safe_abs_path(os.path.commonpath(list(abs_fnames)))
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError: cross-drive commonpath on Windows (e.g. C: vs E:).
         pass
-
-    try:
-        return safe_abs_path(os.getcwd())
-    except FileNotFoundError:
-        # Fallback if cwd is deleted
-        return "."
+    # Restore the original safe fallback: callers assign this straight to
+    # Coder.root, and Path(False) (or the implicit None for empty input)
+    # would TypeError on the next Path(root) call. "" resolves as the CWD,
+    # matching the pre-existing behavior.
+    return ""
 
 
 def format_tokens(count):

@@ -1,0 +1,55 @@
+/* ------------------------------------------------------------- workbench */
+
+.workbench-panel {
+  display: grid;
+  flex: 1 1 0;
+  grid-template-rows: minmax(220px, 1.25fr) minmax(160px, 1fr);
+  min-width: min(50%, 440px);
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--border);
+  background: transparent;
+}
+
+.workbench-panel[data-browser-collapsed],
+.workbench-panel:has(browser-panel[data-collapsed]) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.workbench-panel[data-cli-collapsed],
+.workbench-panel:has(cli-panel[data-collapsed]) {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.workbench-panel[data-browser-collapsed][data-cli-collapsed],
+.workbench-panel:has(browser-panel[data-collapsed]):has(cli-panel[data-collapsed]) {
+  grid-template-rows: auto auto;
+  align-content: start;
+}
+
+.workbench-panel:has(browser-panel[data-collapsed]) browser-panel {
+  height: auto;
+}
+
+.workbench-panel .browser-panel,
+.workbench-panel .cli-panel {
+  border-left: 0;
+}
+
+@media (max-width: 940px) {
+  .workbench-panel {
+    display: none;
+  }
+}
+
+.workspace-shell[data-fullscreen-pane='browser'] .workbench-panel,
+.workspace-shell[data-fullscreen-pane='cli'] .workbench-panel {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.workbench-panel[data-fullscreen-pane='browser'] > cli-panel,
+.workbench-panel[data-fullscreen-pane='cli'] > browser-panel {
+  display: none;
+}

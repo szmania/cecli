@@ -248,9 +248,18 @@ class SessionManager:
                 self.io.tool_warning(f"Could not restore sub-agent from {sub_file}: {e}")
 
     async def _reload_sub_agent(self, service, sub_file: Path) -> None:
-        """Spawn and restore a single sub-agent from its saved payload."""
+        """Spawn and restore a single sub-agent from its saved payload.
+
+        Only sub-agents that were still relevant when the session was saved are
+        rebuilt: independent agents are always restored, while a dependent agent
+        is restored only if it had not finished or errored. The transient
+        ``memorizer`` helper is never restored.
+        """
         sub_data = self._read_session_payload(sub_file, quiet=True)
         if not isinstance(sub_data, dict):
+            return
+
+        if not subagents.should_restore_sub_agent(sub_data):
             return
 
         name = subagents.resolve_reload_agent_name(
@@ -259,9 +268,13 @@ class SessionManager:
         if not name:
             return
 
-        new_coder, _info = await service.spawn(
-            name, parent=self.coder, auto_reap=False, independent=True
-        )
+        independent = bool(sub_data.get("independent", True))
+        spawn_kwargs = {"auto_reap": False, "independent": independent}
+        resume_worktree = sub_data.get("worktree")
+        if resume_worktree is not None:
+            spawn_kwargs["resume_worktree"] = resume_worktree
+
+        new_coder, _info = await service.spawn(name, parent=self.coder, **spawn_kwargs)
 
         sub_manager = SessionManager(new_coder, self.io)
         applied, _edit_format = await sub_manager._apply_session_data(
@@ -296,7 +309,7 @@ class SessionManager:
             return session_file
 
         self.io.tool_error(f"Session not found: {session_identifier}")
-        self.io.tool_output("Use /list-sessions to see available sessions.")
+        self.io.tool_output("Use /sessions list to see available sessions.")
 
         return None
 

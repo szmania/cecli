@@ -11,12 +11,18 @@ import queue as _queue
 import weakref
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
+from cecli.helpers.approvals import ApprovalsPolicy
 from cecli.report import update_error_prefix
 from cecli.signals import ReloadProgramSignal, SwitchCoderSignal
 
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+# Non-TUI prompts poll this often for programmatic input. Polling keeps the
+# producer side loop-agnostic: queue.Queue is thread-safe, so a driver never
+# needs to know which event loop the prompt is running on.
+_QUEUE_POLL_INTERVAL = 0.1
 
 
 class IOProxy(Generic[T]):
@@ -126,11 +132,49 @@ class IOProxy(Generic[T]):
             kwargs["coder_uuid"] = self._coder_uuid
         return self._target.assistant_output(message=message, pretty=pretty, **kwargs)
 
+    def emit(self, event: dict, **kwargs: Any) -> Any:
+        """Forward a structured GUI event with coder_uuid injected."""
+        if "coder_uuid" not in kwargs:
+            kwargs["coder_uuid"] = self._coder_uuid
+        return self._target.emit(event, **kwargs)
+
+    def tool_call_event(self, tool_call_id: str, status: str, **kwargs: Any) -> Any:
+        """Forward tool_call_event with coder_uuid injected."""
+        if "coder_uuid" not in kwargs:
+            kwargs["coder_uuid"] = self._coder_uuid
+        return self._target.tool_call_event(tool_call_id, status, **kwargs)
+
+    def diff_event(self, file_path: str, diff: str, **kwargs: Any) -> Any:
+        """Forward diff_event with coder_uuid injected, when the backend supports it."""
+        handler = getattr(self._target, "diff_event", None)
+        if handler is None:
+            return None
+
+        if "coder_uuid" not in kwargs:
+            kwargs["coder_uuid"] = self._coder_uuid
+        return handler(file_path, diff, **kwargs)
+
     def reset_streaming_response(self, **kwargs) -> Any:
         """Forward reset_streaming_response with coder_uuid injected."""
         if "coder_uuid" not in kwargs:
             kwargs["coder_uuid"] = self._coder_uuid
         return self._target.reset_streaming_response(**kwargs)
+
+    def ring_bell(self, **kwargs: Any) -> Any:
+        """Forward ring_bell with coder_uuid and is_workflow injected."""
+        if "coder_uuid" not in kwargs:
+            kwargs["coder_uuid"] = self._coder_uuid
+        if "is_workflow" not in kwargs:
+            kwargs["is_workflow"] = self._is_workflow_agent()
+        return self._target.ring_bell(**kwargs)
+
+    def notify_user_input_required(self, **kwargs: Any) -> Any:
+        """Forward notify_user_input_required with coder_uuid and is_workflow injected."""
+        if "coder_uuid" not in kwargs:
+            kwargs["coder_uuid"] = self._coder_uuid
+        if "is_workflow" not in kwargs:
+            kwargs["is_workflow"] = self._is_workflow_agent()
+        return self._target.notify_user_input_required(**kwargs)
 
     async def get_input(self, *args, **kwargs):
         """Get input for this specific coder via per-coder queue.
@@ -140,8 +184,9 @@ class IOProxy(Generic[T]):
         proxy's coder, the input is for a sub-agent — route it via
         AgentService by calling generate() on the sub-agent, then loop.
 
-        In non-TUI mode, delegates to the base InputOutput and wraps the
-        plain-string result as ``(user_input, None)``.
+        In non-TUI mode, returns a queue-pushed answer when one is waiting,
+        otherwise reads the base InputOutput terminal prompt. A push is
+        delivered even while that prompt is open.
 
         Returns:
             tuple[str, str | None]: (user_input, coder_uuid).
@@ -174,19 +219,85 @@ class IOProxy(Generic[T]):
                     return user_input, coder_uuid
                 return (result, None)
 
-        # Non-TUI mode: delegate to base InputOutput
-        result = await self._target.get_input(*args, **kwargs)
+        # Non-TUI mode: honor a queued answer, else read the terminal prompt.
+        payload, result = await self._terminal_or_queued(
+            lambda: self._target.get_input(*args, **kwargs),
+            key="text",
+            keep_draft=True,
+        )
+
+        if payload is not None:
+            text = payload["text"]
+            self.user_input(text)
+            return text, payload.get("coder_uuid", self._coder_uuid)
+
         if isinstance(result, tuple) and len(result) == 2:
             return result
 
         return (result, None)
 
     async def confirm_ask(self, *args, **kwargs):
-        """Forward confirm_ask — per-coder queue iteration is handled by
-        TextualInputOutput which now iterates all per-coder queues."""
+        """Confirm through the TUI queues or the terminal prompt.
+
+        TUI mode delegates to ``TextualInputOutput``, which iterates all
+        per-coder queues. Non-TUI mode honors a queued ``{"confirmed": ...}``
+        payload when one is waiting, otherwise reads the terminal prompt.
+
+        Coders whose ``approvals_policy`` has ``mode: yolo`` are auto-confirmed.
+        They run with nobody watching, and — more importantly — a blocking
+        prompt has to be awaited
+        workflow runs on the main (Textual) loop, so blocking there used to
+        rebind ``queues``' global input-wake slot and strand the primary coder's
+        input pump. Non-YOLO per-agent policies are passed to the target so its
+        prompt honors the agent's mode and categories.
+        """
+        from cecli.helpers.approvals import ApprovalMode
+
+        coder_ref = getattr(self, "_coder", None)
+        coder = coder_ref() if coder_ref is not None else None
+        coder_policy = getattr(coder, "approvals_policy", None) if coder is not None else None
+
+        if not isinstance(coder_policy, ApprovalsPolicy):
+            coder_policy = None
+
+        if coder_policy is not None:
+            if coder_policy.mode is ApprovalMode.YOLO:
+                question = args[0] if args else kwargs.get("question", "")
+                logger.debug(
+                    "auto-confirming %r for yolo coder %s (approvals_policy)",
+                    question,
+                    self._coder_uuid,
+                )
+                return True
+
+            if "approvals" not in kwargs and coder_policy is not getattr(
+                self._target, "approvals", None
+            ):
+                kwargs["approvals"] = coder_policy
+
         if "coder_uuid" not in kwargs:
             kwargs["coder_uuid"] = self._coder_uuid
-        return await self._target.confirm_ask(*args, **kwargs)
+
+        if hasattr(self._target, "output_queue"):
+            return await self._target.confirm_ask(*args, **kwargs)
+
+        question = args[0] if args else kwargs.get("question", "")
+        payload, result = await self._terminal_or_queued(
+            lambda: self._target.confirm_ask(*args, **kwargs),
+            key="confirmed",
+        )
+
+        if payload is None:
+            return result
+
+        self.num_user_asks += 1
+        return self._apply_confirmation(
+            payload["confirmed"],
+            question,
+            kwargs.get("subject"),
+            kwargs.get("group"),
+            kwargs.get("group_response"),
+        )
 
     async def recreate_input(self, future=None):
         """Per-coder recreate_input — each coder gets its own input task.
@@ -258,6 +369,20 @@ class IOProxy(Generic[T]):
         await self.stop_input_task()
         await self.stop_output_task()
 
+    @property
+    def approvals(self):
+        """Return this coder's approval policy, falling back to the shared target."""
+        coder_ref = getattr(self, "_coder", None)
+        coder = coder_ref() if coder_ref is not None else None
+
+        if coder is not None:
+            policy = getattr(coder, "approvals_policy", None)
+
+            if isinstance(policy, ApprovalsPolicy):
+                return policy
+
+        return getattr(self._target, "approvals", None)
+
     def __getattr__(self, name: str) -> Any:
         # Per-coder task attributes — return from per-coder storage
         if name == "input_task":
@@ -282,6 +407,97 @@ class IOProxy(Generic[T]):
         # Everything else → shared target
         else:
             setattr(self._target, name, value)
+
+    async def _terminal_or_queued(self, terminal, key, keep_draft=False):
+        """Return ``(payload, None)`` from the queue, else ``(None, result)``.
+
+        The terminal read is polled against this coder's queue so a push is
+        delivered even while the prompt is open. A prompt session that cannot
+        be cancelled (``InterruptibleInput``/``input()``) is awaited as-is; the
+        queue is checked again on the next prompt.
+        """
+        from cecli.helpers import queues
+
+        payload = queues.pop_coder_input(self._coder_uuid, key)
+        if payload is not None:
+            return payload, None
+
+        if getattr(self, "prompt_session", None) is None:
+            return None, await terminal()
+
+        terminal_task = asyncio.create_task(terminal())
+        try:
+            while True:
+                done, _ = await asyncio.wait({terminal_task}, timeout=_QUEUE_POLL_INTERVAL)
+                if done:
+                    return None, terminal_task.result()
+
+                payload = queues.pop_coder_input(self._coder_uuid, key)
+                if payload is not None:
+                    if keep_draft:
+                        self._stash_prompt_draft()
+                    return payload, None
+        finally:
+            if not terminal_task.done():
+                terminal_task.cancel()
+
+            try:
+                await terminal_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _stash_prompt_draft(self):
+        """Keep text the user was typing when a queued answer preempts the prompt."""
+        session = getattr(self._target, "prompt_session", None)
+        buffer = getattr(getattr(session, "app", None), "current_buffer", None)
+        draft = getattr(buffer, "text", "")
+        if draft:
+            self._target.placeholder = draft
+
+    def _apply_confirmation(self, response, question, subject, group, group_response):
+        """Map a queued confirmation payload to ``confirm_ask``'s return value."""
+        if isinstance(response, str):
+            response = response.strip().lower()
+
+        if response == "never":
+            self.never_prompts.add((question, subject))
+            return False
+
+        if response == "tweak":
+            return "tweak"
+
+        if response == "all":
+            if group:
+                group.preference = "all"
+            if group_response:
+                self.group_responses[group_response] = True
+            return True
+
+        if response == "skip":
+            if group:
+                group.preference = "skip"
+            if group_response:
+                self.group_responses[group_response] = False
+            return False
+
+        if response in ("no", "n", "false", "0"):
+            return False
+
+        return bool(response)
+
+    def _is_workflow_agent(self) -> bool:
+        """Return True if the proxied coder is a workflow (wf:*) sub-agent."""
+        _ref = getattr(self, "_coder", None)
+        coder = _ref() if _ref is not None else None
+        if coder is None:
+            return False
+        try:
+            from cecli.helpers.agents.service import AgentService
+
+            name = AgentService.get_agent_name(coder)
+            return name is not None and name.startswith("wf:")
+        except Exception:
+            return False
 
 
 # --- THE TYPE HINTING TRICK ---

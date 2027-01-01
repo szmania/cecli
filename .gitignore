@@ -1,25 +1,28 @@
-# Ignore everything
-*
+# Ignore everything at the top level
+/*
 
-# But descend into directories
-!*/
-
-# Recursively allow files under subtree
-!/.github/**
-!/cecli/**
-!/benchmark/**
-!/docker/**
-!/requirements/**
-!/scripts/**
-!/tests/**
+# Then allow only specific directories; their contents are tracked
+!/.github
+!/.signpath
+!/cecli
+!/benchmark
+!/desktop
+!/docker
+!/requirements
+!/scripts
+!/tests
 
 # Specific Files
+!/.actrc
 !/.dockerignore
 !/.flake8
 !/.gitattributes
 !/.gitignore
 !/.pre-commit-config.yaml
 !/CHANGELOG.md
+!/Cargo.lock
+!/Cargo.toml
+!/CODE_SIGNING_POLICY.md
 !/CNAME
 !/CONTRIBUTING.md
 !/HISTORY.md
@@ -48,3 +51,15 @@ cecli/website/_site/*
 cecli/website/.sass-cache/*
 cecli/website/.docmd-*/*
 cecli/website/node_modules/*
+
+# Desktop local Python runtime (build-host only)
+desktop/.runtime/
+desktop/node_modules/
+desktop/__pycache__/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/binaries/
+desktop/src-tauri/tauri.version.conf.json
+desktop/src-tauri/tauri.rpm.version.conf.json
+desktop/dist/
+desktop/*.log

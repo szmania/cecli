@@ -1,0 +1,62 @@
+/* stylelint-disable */
+
+@import "tailwindcss";
+
+/* Catppuccin Latte palette for daisyUI components. */
+:root {
+  color-scheme: light;
+
+  --color-base-100: #f7f8fb;
+  --color-base-200: #e6e9ef;
+  --color-base-300: #dce0e8;
+  --color-base-content: #4c4f69;
+  --color-primary: #8839ef;
+  --color-primary-content: #f7f8fb;
+  --color-secondary: #7287fd;
+  --color-secondary-content: #f7f8fb;
+  --color-accent: #179299;
+  --color-accent-content: #f7f8fb;
+  --color-neutral: #4c4f69;
+  --color-neutral-content: #eff1f5;
+  --color-info: #1e66f5;
+  --color-info-content: #f7f8fb;
+  --color-success: #40a02b;
+  --color-success-content: #f7f8fb;
+  --color-warning: #df8e1d;
+  --color-warning-content: #3a2a09;
+  --color-error: #d20f39;
+  --color-error-content: #f7f8fb;
+
+  --radius-selector: 0.75rem;
+  --radius-field: 0.625rem;
+  --radius-box: 1.5rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+@import "./base.css";
+@import "./theme.css";
+@import "./backdrop.css";
+@import "./glass.css";
+@import "./layout.css";
+@import "./header.css";
+@import "./controls.css";
+@import "./actions.css";
+@import "./sidebar.css";
+@import "./chat.css";
+@import "./markdown.css";
+@import "./thoughts.css";
+@import "./tool.css";
+@import "./plan.css";
+@import "./panels.css";
+@import "./permission.css";
+@import "./composer.css";
+@import "./browser.css";
+@import "./workbench.css";
+@import "./cli.css";
+@import "./agent.css";
+@import "./utilities.css";
+@import "./motion.css";
+@import "./responsive.css";

@@ -31,13 +31,14 @@ usage: cecli [-h] [--model] [--openai-api-key] [--anthropic-api-key]
              [--enable-context-compaction | --no-enable-context-compaction]
              [--context-compaction-max-tokens]
              [--context-compaction-summary-tokens]
-             [--cache-prompts | --no-cache-prompts]
-             [--cache-keepalive-pings] [--map-tokens]
+             [--map-tokens]
              [--map-refresh] [--map-multiplier-no-files]
              [--input-history-file] [--chat-history-file]
              [--restore-chat-history | --no-restore-chat-history]
              [--llm-history-file] [--dark-mode] [--light-mode]
-             [--pretty | --no-pretty] [--stream | --no-stream]
+             [--pretty | --no-pretty]
+             [--markdown | --no-markdown]
+             [--stream | --no-stream]
              [--user-input-color] [--tool-output-color]
              [--tool-error-color] [--tool-warning-color]
              [--assistant-output-color] [--completion-menu-color]
@@ -47,7 +48,7 @@ usage: cecli [-h] [--model] [--openai-api-key] [--anthropic-api-key]
              [--show-diffs] [--git | --no-git]
              [--gitignore | --no-gitignore]
              [--add-gitignore-files | --no-add-gitignore-files]
-             [--aiderignore] [--subtree-only]
+             [--cecli-ignore] [--subtree-only]
              [--auto-commits | --no-auto-commits]
              [--dirty-commits | --no-dirty-commits]
              [--attribute-author | --no-attribute-author]
@@ -66,11 +67,11 @@ usage: cecli [-h] [--model] [--openai-api-key] [--anthropic-api-key]
              [--show-release-notes | --no-show-release-notes]
              [--install-main-branch] [--upgrade] [--version]
              [--message] [--message-file]
-             [--gui | --no-gui | --browser | --no-browser]
+             [--browser BROWSER_CONFIG_JSON]
              [--copy-paste | --no-copy-paste] [--apply]
              [--apply-clipboard-edits] [--exit] [--show-repo-map]
              [--show-prompts] [--voice-format] [--voice-language]
-             [--voice-input-device] [--disable-playwright] [--file]
+             [--voice-input-device] [--file]
              [--read] [--vim] [--chat-language] [--commit-language]
              [--yes-always] [-v] [--load] [--encoding]
              [--line-endings] [-c] [--env-file]
@@ -158,7 +159,7 @@ Verify the SSL cert when connecting to models (default: True) Default: True Envi
 Timeout in seconds for API calls (default: None) Environment variable: `CECLI_TIMEOUT`
 
 ### `--edit-format EDIT_FORMAT`
-Specify what edit format the LLM should use (default depends on model) Environment variable: `CECLI_EDIT_FORMAT` Aliases:
+Specify what edit format the LLM should use (default: agent) Environment variable: `CECLI_EDIT_FORMAT` Aliases:
   - `--edit-format EDIT_FORMAT`
   - `--chat-mode EDIT_FORMAT`
 
@@ -208,15 +209,6 @@ The target maximum number of tokens for the generated summary. (default: 4096) D
 ### `--max-compaction-retries VALUE`
 Maximum number of automatic compaction and retry attempts when a context window error occurs (default: 3, range: 1-10). In agent mode, this is capped at 2 retries for safety. Default: 3 Environment variable: `CECLI_MAX_COMPACTION_RETRIES`
 
-## Cache settings:
-
-### `--cache-prompts`
-Enable caching of prompts (default: False) Default: False Environment variable: `CECLI_CACHE_PROMPTS` Aliases:
-  - `--cache-prompts`
-  - `--no-cache-prompts`
-
-### `--cache-keepalive-pings VALUE`
-Number of times to ping at 5min intervals to keep prompt cache warm (default: 0) Default: 0 Environment variable: `CECLI_CACHE_KEEPALIVE_PINGS`
 
 ## Repomap settings:
 
@@ -224,7 +216,7 @@ Number of times to ping at 5min intervals to keep prompt cache warm (default: 0)
 Suggested number of tokens to use for repo map, use 0 to disable Environment variable: `CECLI_MAP_TOKENS`
 
 ### `--map-refresh VALUE`
-Control how often the repo map is refreshed. Options: auto, always, files, manual (default: auto) Default: auto Environment variable: `CECLI_MAP_REFRESH`
+Control how often the repo map is refreshed. Options: auto, always, files, manual (default: files) Default: files Environment variable: `CECLI_MAP_REFRESH`
 
 ### `--map-multiplier-no-files VALUE`
 Multiplier for map tokens when no files are specified (default: 2) Default: 2 Environment variable: `CECLI_MAP_MULTIPLIER_NO_FILES`
@@ -261,6 +253,12 @@ Enable/disable pretty, colorized output (default: True) Default: True Environmen
   - `--pretty`
   - `--no-pretty`
 
+### `--markdown`
+Render assistant output as markdown (default: False) Default: False Environment variable:
+`CECLI_MARKDOWN` Aliases:
+  - `--markdown`
+  - `--no-markdown`
+
 ### `--stream`
 Enable/disable streaming responses (default: True) Default: True Environment variable: `CECLI_STREAM` Aliases:
   - `--stream`
@@ -284,7 +282,8 @@ Set the color for tool error messages (default: #FF2222) Default: #FF2222 Enviro
 Set the color for tool warning messages (default: #FFA500) Default: #FFA500 Environment variable: `CECLI_TOOL_WARNING_COLOR`
 
 ### `--assistant-output-color VALUE`
-Set the color for assistant output (default: #0088ff) Default: #0088ff Environment variable: `CECLI_ASSISTANT_OUTPUT_COLOR`
+Set the color for assistant output (default: terminal default) Environment variable:
+`CECLI_ASSISTANT_OUTPUT_COLOR`
 
 ### `--completion-menu-color COLOR`
 Set the color for the completion menu (default: terminal's default text color) Environment variable: `CECLI_COMPLETION_MENU_COLOR`
@@ -482,8 +481,8 @@ Specify the input device name for voice recording Environment variable: `CECLI_V
 
 ## Other settings:
 
-### `--disable-playwright`
-Never prompt for or attempt to install Playwright for web scraping (default: False). Default: False Environment variable: `CECLI_DISABLE_PLAYWRIGHT`
+### `--browser BROWSER_CONFIG_JSON`
+Specify browser-harness configuration as a JSON/YAML string or file path Environment variable: `CECLI_BROWSER`
 
 ### `--file FILE`
 specify a file to edit (can be used multiple times) Environment variable: `CECLI_FILE`

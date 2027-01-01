@@ -22,7 +22,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ["3.14", "3.13", "3.12", "3.11", "3.10"]
@@ -38,11 +38,6 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
-    - name: Install system dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libportaudio2
-
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -52,10 +47,10 @@ jobs:
           pytest-asyncio \
           pytest-env \
           pytest-mock \
+          aiohttp \
           -r requirements/requirements.in \
           -r requirements/requirements-help.in \
-          -r requirements/requirements-playwright.in \
-          ".[help,playwright]"
+          ".[help]"
       env:
         PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
 

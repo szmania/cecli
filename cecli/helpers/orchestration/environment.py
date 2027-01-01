@@ -19,6 +19,7 @@ import traceback
 from typing import Any
 
 from cecli.helpers import nested, responses
+from cecli.helpers.conversation import wrap_context
 from cecli.helpers.orchestration.agent_proxy import AgentProxy
 from cecli.helpers.orchestration.safe_methods import (
     GatherResult,
@@ -192,7 +193,7 @@ class AgentExecutionEnv:
     Provides:
     - `Agent`  : proxy to look up and call tools and other core agentic utility methods
     - `gather` : safe parallel execution helper
-    - `state`  : persistent dict (survives across Orchestrate calls)
+    - `state`  : persistent dict (survives across Script calls)
     - `print`  : captured output
     - `range`, `len`, `int`, `str`, `list`, `dict`, `bool`, `Exception`
 
@@ -537,54 +538,34 @@ def build_orchestration_context_block(agent_config: dict[str, Any]) -> str | Non
     """
     Build the orchestration context block that explains calling conventions.
 
-    Only returns content if `allow_orchestration` is enabled in agent_config.
+    Only returns content if `allow_scripting` (or its deprecated
+    `allow_orchestration` alias) is enabled in agent_config.
     """
-    if not agent_config.get("allow_orchestration", True):
+    allow_scripting = nested.first_present(
+        agent_config, ["allow_scripting", "allow_orchestration"], True
+    )
+
+    if not allow_scripting:
         return None
 
     orchestration_config = agent_config.get("orchestration", {})
 
-    context = """<context name="orchestration" from="agent">
-The `Orchestrate` tool runs Python in a sandbox where you can script other tools programmatically. 
-Use it for batch, loop-heavy, and repeat-able workflows.
-The sandbox is stateless between calls — variables don't persist. To carry values across calls, use `state` (per-agent) or `shared_state` (cross-agent).
-You may need to explore the below primitives to understand how to use the sandbox effectively.
+    context = wrap_context(
+        "orchestration",
+        """`Script` sandbox is stateless between calls; persist values in `state` (per-agent) or `shared_state` (cross-agent; `state.get(k)` falls back to it).
 
-### Primitives
+Primitives:
+- `Agent.allowed_methods()` / `Agent.allowed_tools()` — list helpers / available tools
+- `Agent.get_tool(name)` — tool proxy (case-insensitive; `Local--` / `{{Server Name}}--` prefixes ok)
+- `Agent.get_tool_schema(name)` / `Agent.get_tool_signature(name)` — JSON schema / Python signature (`= ...` = optional without default)
+- `await tool.call(**params)` — invoke tool (keyword args matching schema); returns `{"result", "errors", "details"}`
+- `Agent.peek(result)` / `Agent.get_value(result, path, default?)` — inspect/extract via dot-path
+- `gather(**tasks)` — run named tasks concurrently; results expose `.key` and `["key"]`
+- `print(...)`, `reset(local_vars=True, state=False)`, `typeof(x)`, `isinstance`, `hasattr`, `repr`, `vars`
 
-| Primitive | What it does |
-|-----------|--------------|
-| `Agent.allowed_methods()` / `Agent.allowed_tools()` | List helper methods and available tools |
-| `Agent.get_tool(name)` | Get a tool proxy (case-insensitive; `Local--` / `{{Server Name}}--` prefixes ok) |
-| `Agent.get_tool_schema(name)` | Return a copy of the full function-calling JSON schema |
-| `Agent.get_tool_signature(name)` | Return a readable Python-style signature; optional params without defaults appear as `= ...` |
-| `await tool.call(**params)` | Run a tool; returns `{"result": [...], "errors": [...], "details": [...]}`, items with shape `{"content", "_"}` |
-| `Agent.peek(result)` / `Agent.get_value(result, path, default?)` | Inspect / extract values from tool results. path is dot-separated string |
-| `Agent.resolve_regions(path, specs)` / `Agent.edit_region(path, edits)` | Resolve text boundaries once, then apply edits |
-| `gather(**tasks)` | Run tasks concurrently; results expose `.key` and `["key"]` |
-| `state` / `shared_state` | Persistent dicts that survive between Orchestrate calls; `state.get(k)` falls back to `shared_state`. Use these for anything you need to reuse in a later call |
-| `print(...)` / `reset(local_vars=True, state=False)` | Emit output / clear namespaces |
-| `typeof(x)`, `isinstance(x, t)`, `hasattr(x, n)`, `repr(x)`, `vars(obj)` | Type inspection and debugging |
-
-### Region editing
-
-- `resolve_regions(path, specs)`: 
-  `specs` = `[{"name", "start", "end", "start_line_hint"?, "end_line_hint"?}]`; `start`/`end` are line text, `@L{num}`, or a content ID. 
-  Returns `regions` with `.get(name)` -> `{"start", "end", "start_line", "end_line"}` plus `.get_start(name)` / `.get_end(name)`.
-- `edit_region(path, edits)`: 
-  `edits` = `[{"region": regions.get(name), "text", "operation" ("replace"|"delete", default "replace")}]`.
-
-### Modules
-
-Pre-imported, read-only: `re`, `math`, `itertools`, `collections`, `datetime`, `pathlib` (I/O blocked), `json`, `traceback`. Any other import fails.
-
-### Conventions
-
-- Keyword args only; `gather()` takes named tasks
-- Do not touch private (`_`) attributes or `__builtins__`
-- Always `await` tool calls
-- Inspect tool results with `Agent.peek()` / `Agent.get_value()`; edit files via `Agent.resolve_regions()` + `Agent.edit_region()` or `EditFile` directly
-</context>"""
+Pre-imported modules (read-only; other imports fail): `re`, `math`, `itertools`, `collections`, `datetime`, `pathlib` (no I/O), `json`, `traceback`.
+Rules: keyword args only; always `await` tool calls; no private (`_`) attrs or `__builtins__`.""",
+    )
 
     # Task 6: Append sandbox configuration overrides when non-empty
     if orchestration_config:

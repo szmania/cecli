@@ -31,6 +31,7 @@ DEEP_MERGE_LIST_FIELDS: frozenset[str] = frozenset(
         "file",
         "read",
         "mcp_servers_files",
+        "acp_models",
         "set_env",
         "api_key",
         "alias",
@@ -55,13 +56,16 @@ DEEP_MERGE_LIST_FIELDS: frozenset[str] = frozenset(
 DEEP_MERGE_JSON_FIELDS: frozenset[str] = frozenset(
     {
         "agent_config",
+        "browser",
         "mcp_servers",
         "hooks",
         "model_providers",
         "security_config",
         "retries",
         "custom",
+        "decisions",
         "tui_config",
+        "workflows",
     }
 )
 
@@ -250,7 +254,7 @@ def get_parser(default_config_files, git_root):
         metavar="EDIT_FORMAT",
         choices=edit_format_choices,
         default=None,
-        help="Specify what edit format the LLM should use (default depends on model)",
+        help="Specify what edit format the LLM should use (default: agent)",
     )
     group.add_argument(
         "--ask",
@@ -360,7 +364,9 @@ def get_parser(default_config_files, git_root):
         metavar="RETRIES_JSON",
         help=(
             'Specify LLM retry configuration as a JSON/YAML string (e.g., \'{"retry_on_empty": '
-            "true}')"
+            'true, "retry-on-unauthorized": false, "fallbacks": {"models": {"model": '
+            '["backup-model"]}, "keys": {"openai": ["OPENAI_API_KEY", '
+            '"OPENAI_API_KEY_2"]}}}\')'
         ),
         default=None,
     )
@@ -428,6 +434,33 @@ def get_parser(default_config_files, git_root):
         default=None,
     )
     group.add_argument(
+        "--workflows",
+        metavar="WORKFLOWS_JSON",
+        help=(
+            "Specify workflows configuration as an inline JSON/YAML string (e.g.,"
+            ' \'[{"name": "nightly", "tasks": [...]}]\') or a path to a workflows file'
+        ),
+        default=None,
+    )
+    group.add_argument(
+        "--scheduler",
+        metavar="SCHEDULER_CONFIG_JSON",
+        help="Specify scheduler configuration as a JSON string",
+        default=None,
+    )
+    group.add_argument(
+        "--decisions",
+        "--system-one",
+        dest="decisions",
+        metavar="DECISIONS_JSON",
+        help=(
+            "Specify the decision endpoint config as a JSON/YAML string (e.g.,"
+            ' \'{"api": "system_one", "api_base": "http://127.0.0.1:8000",'
+            ' "model_name": "von-latest"}\')'
+        ),
+        default=None,
+    )
+    group.add_argument(
         "--agent-model",
         metavar="AGENT_MODEL",
         default=None,
@@ -436,10 +469,10 @@ def get_parser(default_config_files, git_root):
     group.add_argument(
         "--auto-save",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=True,
         help=(
             "Enable/disable automatic saving of sessions as --auto-save-session-name (default:"
-            " False)"
+            " True)"
         ),
     )
     group.add_argument(
@@ -517,17 +550,40 @@ def get_parser(default_config_files, git_root):
     )
 
     ##########
+    group = parser.add_argument_group("Browser Settings")
+    group.add_argument(
+        "--browser",
+        metavar="BROWSER_CONFIG_JSON",
+        default=None,
+        help=(
+            "Specify browser-harness configuration as a JSON/YAML string or file path (e.g., "
+            '\'{"cdp_url": "http://127.0.0.1:9222", "launch": true}\')'
+        ),
+    )
+
     group = parser.add_argument_group("Security Settings")
     group.add_argument(
         "--security-config",
         metavar="SECURITY_CONFIG_JSON",
         help=(
             'Specify Security configuration as a JSON string (e.g., \'{"allowed-domains":'
-            ' ["github.com"]}\')'
+            ' ["github.com"]}\'). For MXC sandboxing add: \'{"mxc": {"enabled": true,'
+            ' "request_path": ".cecli/mxc-policy.json"}}\' (requires wxc-exec.exe on Windows,'
+            " lxc-exec on Linux, or mxc-exec-mac on macOS)."
         ),
         default=None,
     )
-
+    group.add_argument(
+        "--approval-mode",
+        choices=["manual", "auto", "yolo"],
+        default=None,
+        help=(
+            "Approval mode: auto (default) skips routine prompts and guards risky "
+            "command categories (blocks by default; configurable via "
+            "security-config.approvals.behavior), manual asks for every confirmation, "
+            "yolo skips all confirmations and command checks (like --yes-always-commands)"
+        ),
+    )
     ##########
     group = parser.add_argument_group("Context Compaction")
     group.add_argument(
@@ -570,21 +626,6 @@ def get_parser(default_config_files, git_root):
     )
 
     ##########
-    group = parser.add_argument_group("Cache settings")
-    group.add_argument(
-        "--cache-prompts",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable caching of prompts (default: False)",
-    )
-    group.add_argument(
-        "--cache-keepalive-pings",
-        type=int,
-        default=0,
-        help="Number of times to ping at 5min intervals to keep prompt cache warm (default: 0)",
-    )
-
-    ##########
     group = parser.add_argument_group("Rate limiting")
     group.add_argument(
         "--tokens-per-minute",
@@ -607,10 +648,10 @@ def get_parser(default_config_files, git_root):
     group.add_argument(
         "--map-refresh",
         choices=["auto", "always", "files", "manual"],
-        default="auto",
+        default="files",
         help=(
             "Control how often the repo map is refreshed. Options: auto, always, files, manual"
-            " (default: auto)"
+            " (default: files)"
         ),
     )
     group.add_argument(
@@ -706,6 +747,12 @@ def get_parser(default_config_files, git_root):
         help="Enable/disable pretty, colorized output (default: True)",
     )
     group.add_argument(
+        "--markdown",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Render assistant output as markdown (default: False)",
+    )
+    group.add_argument(
         "--stream",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -739,8 +786,7 @@ def get_parser(default_config_files, git_root):
     )
     group.add_argument(
         "--assistant-output-color",
-        default="#0088ff",
-        help="Set the color for assistant output (default: #0088ff)",
+        help="Set the color for assistant output (default: terminal default)",
     )
     group.add_argument(
         "--show-speed",
@@ -1116,12 +1162,6 @@ def get_parser(default_config_files, git_root):
         default=False,
     )
     group.add_argument(
-        "--disable-playwright",
-        action="store_true",
-        help="Never prompt for or attempt to install Playwright for web scraping (default: False).",
-        default=False,
-    )
-    group.add_argument(
         "--disable-scraping",
         action="store_true",
         help="Disable automatic url scraping entirely web scraping (default: False).",
@@ -1285,6 +1325,57 @@ def get_parser(default_config_files, git_root):
         metavar="SERVER_CONFIG_JSON",
         help="Specify server configuration (WebSocket and headless) as a JSON/YAML string",
         default=None,
+    )
+    group.add_argument(
+        "--acp",
+        action="store_true",
+        default=False,
+        help=(
+            "Run as an Agent Client Protocol (ACP) agent over stdio, for editors such as Zed"
+            " (stdout carries the protocol)"
+        ),
+    )
+    group.add_argument(
+        "--acp-models",
+        action="append",
+        metavar="PATTERN",
+        help=(
+            "Limit the ACP model picker's provider lists to models matching this pattern,"
+            " matched like /models (can be used multiple times)"
+        ),
+    )
+
+    ##########
+    group = parser.add_argument_group("Desktop bridge")
+    group.add_argument(
+        "--desktop-bridge",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
+        "--desktop-bridge-host", default=None, metavar="HOST", help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-port", type=int, default=None, metavar="PORT", help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-workspace", default=None, metavar="PATH", help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-static-root", default=None, metavar="PATH", help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-token", default=None, metavar="TOKEN", help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-terminal-shell", default=None, metavar="SHELL", help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-open", action="store_true", default=False, help=argparse.SUPPRESS
+    )
+    group.add_argument(
+        "--desktop-bridge-no-terminal", action="store_true", default=False, help=argparse.SUPPRESS
     )
 
     ##########

@@ -22,6 +22,8 @@ from .domains import (
     chat_stream,
     gemini_complete,
     gemini_stream,
+    interactions_complete,
+    interactions_stream,
     responses_complete,
     responses_stream,
 )
@@ -56,6 +58,12 @@ async def acompletion(
     # payload (e.g. Bedrock Mantle's SigV4 path).
     resolved["_signer"] = getattr(provider, "sign_request", None)
 
+    # The chat domain reads the provider back off ``resolved`` so it can
+    # delegate endpoint/payload/parsing to providers that override the shared
+    # chat wire (e.g. Ollama's native /api/chat) without threading a new
+    # argument through every family entry point.
+    resolved["_provider"] = provider
+
     headers = dict(resolved.get("extra_headers") or {})
     headers.update(extra_headers or {})
 
@@ -72,13 +80,14 @@ async def acompletion(
     headers = provider.build_headers(resolved, key, family, headers)
 
     # Allow the provider adapter to transform the outgoing message body before
-    # dispatch (e.g. Mistral's strict schema rejects reasoning_content /
-    # provider_specific_fields / function_call and a null tool-call index).
+    # dispatch. The family is passed so strict-schema sanitization only applies
+    # to chat-family (OpenAI /chat/completions) requests.
     # The chat payload echoes prior-turn reasoning_content back for providers
     # that require it (DeepSeek thinking mode); strict providers opt out here so
     # the coercer cannot re-inject a field the transform just stripped.
     resolved["_echo_reasoning_content"] = getattr(provider, "echoes_reasoning_content", True)
-    messages = provider.transform_messages(messages)
+    messages = provider.transform_messages(messages, family)
+    messages = _null_content_to_empty(messages)
 
     if stream:
         gen = _stream_family(family, resolved, messages, tools, key, headers, kwargs)
@@ -104,6 +113,9 @@ async def _complete_family(
 
     if family == "messages":
         return await anthropic_complete(resolved, messages, tools, key, headers, kwargs)
+
+    if family == "interactions":
+        return await interactions_complete(resolved, messages, tools, key, headers, kwargs)
 
     if family == "gemini":
         return await gemini_complete(resolved, messages, tools, key, headers, kwargs)
@@ -135,6 +147,12 @@ async def _stream_family(
 
         return
 
+    if family == "interactions":
+        async for chunk in interactions_stream(resolved, messages, tools, key, headers, kwargs):
+            yield chunk
+
+        return
+
     if family == "gemini":
         async for chunk in gemini_stream(resolved, messages, tools, key, headers, kwargs):
             yield chunk
@@ -160,6 +178,34 @@ async def _apply_normalize(
     """Yield each stream chunk through the provider's ``normalize`` hook."""
     async for chunk in gen:
         yield provider.normalize(family, chunk, resolved)
+
+
+def _null_content_to_empty(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Replace null message ``content`` and assistant ``reasoning_content`` with empty strings.
+
+    Only ``None`` is replaced, and absent ``reasoning_content`` keys stay absent
+    so strict providers (Mistral) do not get it re-added. Copies before mutating.
+    """
+    normalized: List[Dict[str, Any]] = []
+    changed = False
+
+    for msg in messages:
+        if isinstance(msg, dict):
+            if msg.get("content") is None:
+                msg = {**msg, "content": ""}
+                changed = True
+
+            if (
+                msg.get("role") == "assistant"
+                and "reasoning_content" in msg
+                and msg["reasoning_content"] is None
+            ):
+                msg = {**msg, "reasoning_content": ""}
+                changed = True
+
+        normalized.append(msg)
+
+    return normalized if changed else messages
 
 
 __all__ = ["acompletion"]

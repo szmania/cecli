@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import json
-import locale
 import logging
 import os
 import platform
@@ -18,8 +17,15 @@ from cecli.args import AGENT_CONFIG_LIST_FIELDS
 from cecli.change_tracker import ChangeTracker
 from cecli.helpers import nested, responses
 from cecli.helpers.agents.service import AgentService
+from cecli.helpers.agents.tree import AgentTree
 from cecli.helpers.background_commands import BackgroundCommandManager
-from cecli.helpers.conversation import ConversationService, MessageTag
+from cecli.helpers.browser import export_active_cdp_url
+from cecli.helpers.conversation import (
+    ConversationService,
+    MessageTag,
+    is_harness_message,
+    wrap_context,
+)
 from cecli.helpers.similarity import (
     cosine_similarity,
     create_bigram_vector,
@@ -28,6 +34,7 @@ from cecli.helpers.similarity import (
 from cecli.helpers.skills import SkillsManager
 from cecli.hooks import HookIntegration
 from cecli.mcp import LocalServer, McpServerManager
+from cecli.run_cmd import get_shell_info, get_windows_parent_process_name
 from cecli.tools.utils.base_tool import BaseTool
 from cecli.tools.utils.registry import ToolRegistry
 from cecli.utils import copy_tool_call, tool_call_to_dict
@@ -63,20 +70,20 @@ class AgentCoder(Coder):
         self.tool_similarity_threshold = 0.95
         self.max_tool_vector_history = 20
         self.read_tools = {
-            "command",
+            "shell",
             "explorecode",
-            "ls",
             "readfile",
             "grep",
-            "thinking",
             "updatetodolist",
             "searchfacts",
+            "samplefacts",
         }
         self.write_tools = {
-            "command",
-            "editfile",
+            "shell",
+            "writefile",
             "undochange",
             "replacefacts",
+            "injectmemory",
         }
         self.edit_allowed = True
         self.max_tool_calls = 10000
@@ -88,7 +95,6 @@ class AgentCoder(Coder):
         self.file_read_cache = set()
         self.tool_call_count = 0
         self.turn_count = 0
-        self.use_enhanced_context = True
         self._last_edited_file = None
         self._cur_message_divider = None
         self.allowed_context_blocks = set()
@@ -97,12 +103,19 @@ class AgentCoder(Coder):
         self.current_tasks = []
         self.hot_reload_enabled = False
         self.tokens_calculated = False
-        self.skip_cli_confirmations = False
+        self.approvals_policy = None
         self.agent_finished = False
         init_metadata = kwargs.pop("init_metadata", {})
         self.agent_config = self._get_agent_config(config=init_metadata)
         self.max_sub_agents = self.agent_config.get("max_sub_agents", 30)
         self.sub_agent_paths = self.agent_config.get("subagent_paths", [])
+        # Dedicated yield_check counter (separate from num_reflections) so the
+        # yield_check prompt loop can be capped independently of general
+        # reflection retries (CLI-84).
+        self.yield_check_iterations = 0
+        self.max_yield_check_iterations = nested.getter(
+            self.agent_config, "max_yield_check_iterations", 3
+        )
         self._setup_agent()
 
         # primary_root is needed early so the skills and tool registries can
@@ -133,14 +146,16 @@ class AgentCoder(Coder):
     def post_init(self):
         super().post_init()
 
+        export_active_cdp_url(getattr(self.args, "browser", None), include_default_ports=True)
+
         if not self._inherited_tools:
             # Populate per-instance tool and server filters from config
-            self.registered_tools["included"] = set(
-                map(str.lower, self.agent_config.get("tools_includelist", []))
+            included, excluded = ToolRegistry.resolve_tool_filters(
+                self.agent_config.get("tools_includelist", []),
+                self.agent_config.get("tools_excludelist", []),
             )
-            self.registered_tools["excluded"] = set(
-                map(str.lower, self.agent_config.get("tools_excludelist", []))
-            )
+            self.registered_tools["included"] = included
+            self.registered_tools["excluded"] = excluded
             self.registered_servers["included"] = set(
                 map(str.lower, self.agent_config.get("servers_includelist", []))
             )
@@ -170,6 +185,9 @@ class AgentCoder(Coder):
         Returns:
             dict: Agent configuration with defaults for missing values
         """
+        from cecli.helpers.approvals.agents import extract_agent_approval_policy
+        from cecli.helpers.approvals.config import ApprovalsPolicy
+
         config = config or {}
 
         # init_metadata provides agent-config directly, replacing args
@@ -213,16 +231,15 @@ class AgentCoder(Coder):
             config, "large_file_token_threshold", 8192
         )
         config["show_lint_errors"] = nested.getter(config, "show_lint_errors", False)
-        config["skip_cli_confirmations"] = nested.getter(
-            config, "skip_cli_confirmations", nested.getter(config, "yolo", [])
-        )
 
         config["command_timeout"] = nested.getter(config, "command_timeout", 30)
         config["allowed_commands"] = nested.getter(config, "allowed_commands", [])
         config["hot_reload"] = nested.getter(config, "hot_reload", False)
         config["diff_colors"] = nested.getter(config, "diff_colors", True)
         config["allow_nested_delegation"] = nested.getter(config, "allow_nested_delegation", False)
-        config["allow_orchestration"] = nested.getter(config, "allow_orchestration", True)
+        config["allow_scripting"] = bool(
+            nested.first_present(config, ["allow_scripting", "allow_orchestration"], True)
+        )
         config["max_sub_agents"] = nested.getter(config, "max_sub_agents", 30)
 
         if config["max_sub_agents"] == -1:
@@ -236,14 +253,12 @@ class AgentCoder(Coder):
             config,
             ["tools_excludelist", "tools_blacklist"],
             [
-                "gitbranch",
-                "gitdiff",
-                "gitlog",
-                "gitremote",
-                "gitshow",
-                "gitstatus",
+                "manageextensions",
                 "searchfacts",
+                "searchdocs",
                 "replacefacts",
+                "samplefacts",
+                "injectmemory",
             ],
         )
 
@@ -265,27 +280,42 @@ class AgentCoder(Coder):
                     # "context_summary",
                     # "directory_structure",
                     "environment_info",
+                    "browser_automation",
+                    "app_automation",
                     # "git_status",
                     # "symbol_outline",
                     "todo_list",
                     "sub_agents",
                     "skills",
                     "servers",
+                    "memory_facts",
                 },
             )
         )
         config["exclude_context_blocks"] = set(nested.getter(config, "exclude_context_blocks", []))
 
-        if config["allow_orchestration"]:
+        if config["allow_scripting"]:
             config["include_context_blocks"].add("orchestration")
             config["exclude_context_blocks"].discard("orchestration")
         else:
             config["include_context_blocks"].discard("orchestration")
             config["exclude_context_blocks"].add("orchestration")
-            config["tools_excludelist"].append("orchestrate")
+            if "script" not in config["tools_excludelist"]:
+                config["tools_excludelist"].append("script")
+
+        base_policy = nested.getter(self, "args.approvals_policy")
+
+        if not isinstance(base_policy, ApprovalsPolicy):
+            io_policy = nested.getter(self, "io.approvals")
+            base_policy = io_policy if isinstance(io_policy, ApprovalsPolicy) else None
+
+        try:
+            self.approvals_policy = extract_agent_approval_policy(config, base_policy=base_policy)
+        except ValueError as exc:
+            self.start_up_errors.append(f"Invalid agent-config approvals: {exc}")
+            self.approvals_policy = base_policy
 
         self.large_file_token_threshold = config["large_file_token_threshold"]
-        self.skip_cli_confirmations = config["skip_cli_confirmations"]
         self.hot_reload_enabled = config["hot_reload"]
         self.allowed_context_blocks = config["include_context_blocks"]
 
@@ -294,6 +324,12 @@ class AgentCoder(Coder):
                 self.allowed_context_blocks.remove(context_block)
             except KeyError:
                 pass
+
+        if config.get("creator_mode") or config.get("allow_external_paths"):
+            if "searchdocs" in config["tools_excludelist"]:
+                config["tools_excludelist"].remove("searchdocs")
+            if "creator_requirements" not in config["exclude_context_blocks"]:
+                config["include_context_blocks"].add("creator_requirements")
 
         if "skills" in self.allowed_context_blocks:
             config["skills_paths"] = nested.getter(config, "skills_paths", [])
@@ -348,6 +384,10 @@ class AgentCoder(Coder):
             verbose = getattr(self.args, "verbose", False) if self.args else False
             self.mcp_manager = McpServerManager([], self.io, verbose)
 
+        await self._initialize_local_server()
+        await self._connect_configured_servers()
+
+    async def _initialize_local_server(self):
         server_name = "Local"
         server = self.mcp_manager.get_server(server_name)
 
@@ -368,6 +408,35 @@ class AgentCoder(Coder):
             await self.mcp_manager.add_server(local_server, connect=True)
         else:
             await self.mcp_manager.connect_server(server_name)
+
+    async def _connect_configured_servers(self):
+        """Open connections for servers named in this agent's ``servers`` allowlist.
+
+        ``McpServerManager.spawn_child`` only mirrors servers the parent already
+        had connected, so a workflow's declarative ``servers:`` list would never
+        open a connection for servers that are disabled by default (or whose
+        parent connection failed).
+        """
+        included = getattr(self, "registered_servers", {}).get("included") or set()
+
+        for name in sorted(included):
+            if name == "local":
+                continue
+
+            server = self.mcp_manager.get_server(name)
+            if server is None:
+                self.io.tool_warning(
+                    f"MCP server '{name}' is required by this agent but is not configured"
+                )
+                continue
+
+            if server.is_connected:
+                continue
+
+            if not await self.mcp_manager.connect_server(server.name):
+                self.io.tool_warning(
+                    f"Failed to connect MCP server '{server.name}' required by this agent"
+                )
 
     async def _execute_mcp_tool(self, server, tool_name, params):
         """Helper to execute a single MCP tool call, created from legacy format."""
@@ -451,12 +520,12 @@ class AgentCoder(Coder):
         self.context_block_tokens = {}
         if not hasattr(self, "context_blocks_cache"):
             self.context_blocks_cache = {}
-        if not self.use_enhanced_context:
-            return
         try:
             self.context_blocks_cache = {}
             block_types = [
                 "environment_info",
+                "browser_automation",
+                "app_automation",
                 "directory_structure",
                 "git_status",
                 "symbol_outline",
@@ -464,6 +533,7 @@ class AgentCoder(Coder):
                 "servers",
                 "sub_agents",
                 "orchestration",
+                "creator_requirements",
             ]
             for block_type in block_types:
                 if block_type in self.allowed_context_blocks:
@@ -492,10 +562,16 @@ class AgentCoder(Coder):
             content = self.get_context_symbol_outline()
         elif block_name == "context_summary":
             content = self.get_context_summary()
+        elif block_name == "creator_requirements":
+            content = self.get_creator_requirements_context()
         elif block_name == "todo_list":
             content = self.get_todo_list()
         elif block_name == "skills":
             content = self.get_skills_context()
+        elif block_name == "browser_automation":
+            content = self.get_browser_automation_context()
+        elif block_name == "app_automation":
+            content = self.get_app_automation_context()
         elif block_name == "servers":
             content = self.get_servers_context()
         elif block_name == "orchestration":
@@ -526,10 +602,10 @@ class AgentCoder(Coder):
         Generate a symbol outline for files currently in context using Tree-sitter,
         bypassing the cache for freshness.
         """
-        if not self.use_enhanced_context or not self.repo_map:
+        if not self.repo_map:
             return None
         try:
-            result = '<context name="symbol_outline" from="agent">\n'
+            result = ""
             result += "## Symbol Outline (Current Context)\n\n"
             result += (
                 "Code definitions (classes, functions, methods, etc.) found in files currently in"
@@ -539,8 +615,7 @@ class AgentCoder(Coder):
             files_to_outline = list(self.abs_fnames) + list(self.abs_read_only_fnames)
             if not files_to_outline:
                 result += "No files currently in context.\n"
-                result += "</context>"
-                return result
+                return wrap_context("symbol_outline", result)
             all_tags_by_file = defaultdict(list)
             has_symbols = False
             if not self.repo_map:
@@ -579,8 +654,7 @@ class AgentCoder(Coder):
                             kind_to_check = tag.specific_kind or tag.kind
                             result += f"- {tag.name} ({kind_to_check}{line_info})\n"
                         result += "\n"
-            result += "</context>"
-            return result.strip()
+            return wrap_context("symbol_outline", result.strip())
         except Exception as e:
             self.io.tool_error(f"Error generating symbol outline: {str(e)}")
             return None
@@ -596,9 +670,6 @@ class AgentCoder(Coder):
 
         This approach preserves prefix caching while providing fresh context information.
         """
-        if not self.use_enhanced_context:
-            # Use parent's implementation which may use conversation system if flag is enabled
-            return super().format_chat_chunks()
 
         # Choose appropriate fence based on file content
         self.choose_fence()
@@ -621,7 +692,10 @@ class AgentCoder(Coder):
             if info:
                 config = AgentService.get_registry().get(info.name)
                 if config and config.prompt and config.prompt.strip():
-                    ConversationService.get_chunks(self).add_system_message(config.prompt)
+                    prompt = config.prompt
+                    if not is_harness_message(prompt):
+                        prompt = wrap_context("role_and_directives", prompt)
+                    ConversationService.get_chunks(self).add_system_message(prompt)
                     needs_system_prompts = False
 
         if needs_system_prompts:
@@ -668,14 +742,12 @@ class AgentCoder(Coder):
         Generate a summary of the current context, including file content tokens and additional context blocks,
         with an accurate total token count.
         """
-        if not self.use_enhanced_context:
-            return None
         if hasattr(self, "context_blocks_cache") and "context_summary" in self.context_blocks_cache:
             return self.context_blocks_cache["context_summary"]
         try:
             if not hasattr(self, "context_block_tokens") or not self.context_block_tokens:
                 self._calculate_context_block_tokens()
-            result = '<context name="context_summary" from="agent">\n'
+            result = ""
             result += "## Current Context Overview\n\n"
             max_input_tokens = self.get_active_model().info.get("max_input_tokens") or 0
             if max_input_tokens:
@@ -741,9 +813,9 @@ class AgentCoder(Coder):
                 result += f" ({percentage:.1f}% of limit)"
                 if percentage > 80:
                     result += "\n\n⚠ **Context is getting full!**\n"
-                    result += "- Remove non-essential files, skills and tool servers via the `ResourceManager` tool.\n"
+                    result += "- Remove non-essential files, skills and tool servers via the `ManageResources` tool.\n"
                     result += "- Keep only essential files, skills, and MCP servers in context for best performance"
-            result += "\n</context>"
+            result = wrap_context("context_summary", result)
             if not hasattr(self, "context_blocks_cache"):
                 self.context_blocks_cache = {}
             self.context_blocks_cache["context_summary"] = result
@@ -758,17 +830,16 @@ class AgentCoder(Coder):
         Returns formatted string with working directory, platform, date, and other relevant environment details,
         including the agent's own identity and the primary agent's UUID.
         """
-        if not self.use_enhanced_context:
-            return None
         try:
             current_date = datetime.now().strftime("%Y-%m-%d")
             platform_info = platform.platform()
-            language = self.chat_language or locale.getlocale()[0] or "en-US"
-            result = '<context name="environment_info" from="agent">\n'
+            language = self.get_user_language() or "English"
+            result = ""
             result += "## Environment Information\n\n"
             result += f"- Working directory: {self.root}\n"
             result += f"- Current date: {current_date}\n"
             result += f"- Platform: {platform_info}\n"
+            result += f"- Shell: {get_shell_info()}\n"
             result += f"- Language preference: {language}\n"
 
             # Agent identity so the model can recognise itself and the primary
@@ -780,7 +851,10 @@ class AgentCoder(Coder):
             primary_uuid = str(service.coder.uuid)
             self_name = service.get_agent_name(self) or "primary"
             result += f"- Agent: {self_name} ({self_uuid}) [self]\n"
-            result += f"- Primary agent: primary ({primary_uuid})\n"
+            # Workflow agents run in an isolated tree and must not see the
+            # primary agent (nor it them).
+            if AgentTree.is_visible(self_uuid, primary_uuid):
+                result += f"- Primary agent: primary ({primary_uuid})\n"
             if self.repo:
                 try:
                     rel_repo_dir = self.repo.get_rel_repo_dir()
@@ -788,12 +862,13 @@ class AgentCoder(Coder):
                     result += f"- Git repository: {rel_repo_dir} with {num_files:,} files\n"
                 except Exception:
                     result += "- Git repository: active but details unavailable\n"
-                if self.mcp_manager and self.mcp_manager.connected_servers:
-                    num_mcp_servers = len(self.mcp_manager.connected_servers)
-                    result += f"- Connected MCP servers: {num_mcp_servers}\n"
+            else:
                 result += "- Git repository: none\n"
-            result += "</context>"
-            return result
+
+            if self.mcp_manager and self.mcp_manager.connected_servers:
+                num_mcp_servers = len(self.mcp_manager.connected_servers)
+                result += f"- Connected MCP servers: {num_mcp_servers}\n"
+            return wrap_context("environment_info", result)
         except Exception as e:
             self.io.tool_error(f"Error generating environment info: {str(e)}")
             return None
@@ -842,6 +917,7 @@ class AgentCoder(Coder):
         for tool_call in tool_calls_list:
             tool_name = tool_call.function.name
             result_message = ""
+            self.io.tool_call_event(tool_call.id, "in_progress")
             try:
                 if responses.unprefix_tool_name(tool_name)[1].lower() in self.write_tools:
                     used_write_tool = True
@@ -880,7 +956,7 @@ class AgentCoder(Coder):
                 if not parsed_args_list and not args_string:
                     parsed_args_list.append({})
                 all_results_content = []
-                norm_tool_name = tool_name.lower()
+                norm_tool_name = ToolRegistry.normalize_tool_name(tool_name)
                 tasks = []
                 if norm_tool_name in ToolRegistry.get_registered_tools():
                     tool_module = ToolRegistry.get_tool(norm_tool_name)
@@ -978,10 +1054,9 @@ class AgentCoder(Coder):
                     ConversationService.get_manager(self).add_message(
                         message_dict=dict(
                             role="user",
-                            content=(
-                                '<context name="linting_confirmation" from="agent">'
-                                "All linting errors resolved."
-                                "</context>"
+                            content=wrap_context(
+                                "linting_confirmation",
+                                "All linting errors resolved.",
                             ),
                         ),
                         tag=MessageTag.LINT,
@@ -1015,6 +1090,18 @@ class AgentCoder(Coder):
 
         return self.main_model
 
+    async def generate(self, user_message, preproc):
+        """Run generation, then reap sub-agents once this agent is done.
+
+        Reaping here instead of inside the ``Yield`` tool keeps a sub-agent's
+        output container alive until after the turn's output has been emitted,
+        so late output is not routed to the primary agent's panel.
+        """
+        try:
+            return await super().generate(user_message, preproc)
+        finally:
+            await self._reap_finished_sub_agents()
+
     async def reply_completed(self):
         """Process the completed response from the LLM.
 
@@ -1024,26 +1111,25 @@ class AgentCoder(Coder):
 
         Tool extraction and execution is now handled in BaseCoder.consolidate_chunks
         and BaseCoder.process_tool_calls respectively.
+
+        Returns:
+            True when the turn is complete and no further work is needed.
+            False when the turn is not complete; ``reflected_message`` has been
+            set so the caller starts another turn.
         """
         content = self.partial_response_content
         tool_calls_found = bool(self.partial_response_tool_calls)
 
-        # Reap all finished sub-agents with auto_reap enabled
-        try:
-            service = AgentService.get_instance(self)
-            await service.reap_all_finished_agents(parent=service.get_parent(self))
-        except Exception:
-            logger.warning("Failed to reap finished sub-agents", exc_info=True)
-
         # 1. Handle Tool Execution Follow-up (Reflection)
         if self.agent_finished:
+            await self._reap_finished_sub_agents()
             self.tool_usage_history = []
             self.tool_call_vectors = []
             self.reflected_message = None
             if self.files_edited_by_tools:
                 _ = await self.auto_commit(self.files_edited_by_tools)
 
-            return False
+            return True
 
         # 2. Check for unfinished and recently finished background commands
         background_commands = BackgroundCommandManager.list_background_commands()
@@ -1065,6 +1151,7 @@ class AgentCoder(Coder):
             for cmd_key, cmd_info in background_commands.items()
             if not cmd_info.get("running", False)
             and cmd_info.get("end_time")
+            and cmd_info.get("consumed_at") is None
             and (current_time - cmd_info["end_time"]) < command_timeout * 4
         ]
 
@@ -1072,11 +1159,12 @@ class AgentCoder(Coder):
             waiting_msg = (
                 f"⏱️ Waiting for {len(unfinished_commands)} background command(s) to complete..."
             )
-            self.reflected_message = (
+            self.reflected_message = wrap_context(
+                "background_commands",
                 f"⏱️ Waiting for {len(unfinished_commands)} background command(s) to"
-                " complete...\nPlease reply with 'waiting...' if you need the outputs of this"
-                " command for your current task and it has not yet finished or stop the command if"
-                " its outputs are no longer necessary"
+                " complete...\nPlease yield with a timeout if you need the outputs of this"
+                " command for your current task or stop the command if you started it and"
+                " its outputs are no longer necessary",
             )
             self.io.tool_output(waiting_msg)
             sleep_coro = asyncio.sleep(command_timeout / 2)
@@ -1086,16 +1174,30 @@ class AgentCoder(Coder):
                 # stays inside the worker loop and re-prompts, matching the
                 # lint interrupt path above.
                 raise asyncio.CancelledError("Interrupted while waiting for background commands")
-            return True
+            return False
 
         # Check for recently finished commands that need reflection
         if recently_finished_commands and not self.agent_finished:
-            return True  # Retrigger reflection to process recently finished command outputs
+            self.reflected_message = True
+            return False
 
         # 3. If no content and no tools, we might be done or just empty response
         if (not content or not content.strip()) and not tool_calls_found:
+            if (
+                self.is_meaningful_reasoning(self.partial_response_reasoning_content)
+                and self.num_reflections < self.max_reflections
+            ):
+                self.reflected_message = wrap_context(
+                    "empty_response",
+                    "You produced reasoning but no visible reply and no tool calls."
+                    " Continue by replying to the user with your answer or calling the"
+                    " appropriate tool.",
+                )
+                return False
+
             if len(self.tool_usage_history) > self.tool_usage_retries:
                 self.tool_usage_history = []
+
             return True
 
         # 4. If we have called no tools (e.g. the first message)
@@ -1103,10 +1205,35 @@ class AgentCoder(Coder):
         # If a model forgets a tool call, replay the request instead of stopping early
         if self.tool_call_vectors:
             if content and not tool_calls_found and self.num_reflections < self.max_reflections:
-                self.reflected_message = (
-                    "Continue with your task. If you have completed it, call the `Yield` tool."
-                )
-                return True
+                # A text-only response with every todo item checked off is a
+                # conclusion, so let the turn end instead of prompting for more work.
+                if not self._todo_list_is_complete():
+                    self.yield_check_iterations += 1
+
+                    if self.yield_check_iterations >= self.max_yield_check_iterations:
+                        self.io.tool_warning(
+                            f"yield_check limit reached ({self.max_yield_check_iterations}). "
+                            "Forcing yield to prevent infinite loop."
+                        )
+                        self.agent_finished = True
+                        if self.files_edited_by_tools:
+                            await self.auto_commit(self.files_edited_by_tools)
+                        if self.parent_uuid:
+                            try:
+                                AgentService.mark_sub_agent_finished(
+                                    sub_coder_uuid=self.uuid,
+                                    parent_uuid=self.parent_uuid,
+                                    summary="Forced yield: yield_check limit reached",
+                                )
+                            except Exception:
+                                pass
+                        return True
+
+                    self.reflected_message = wrap_context(
+                        "yield_check",
+                        "No tools called, did you mean to yield? If not, please continue with your task.",
+                    )
+                    return False
 
         if tool_calls_found and self.num_reflections < self.max_reflections:
             self.tool_call_count = 0
@@ -1129,7 +1256,7 @@ class AgentCoder(Coder):
                 "\nI will proceed based on the tool results and updated context."
             )
             next_prompt_parts.append(f"\nYour original question was: {original_question}")
-            self.reflected_message = "\n".join(next_prompt_parts)
+            self.reflected_message = wrap_context("reflection", "\n".join(next_prompt_parts))
             self.io.tool_output("Continuing exploration...")
             return False
 
@@ -1141,7 +1268,7 @@ class AgentCoder(Coder):
         self.tool_call_count = 0
         self.files_added_in_exploration = set()
         self.files_edited_by_tools = set()
-        return False
+        return True
 
     async def hot_reload(self):
         if self.hot_reload_enabled:
@@ -1249,7 +1376,7 @@ class AgentCoder(Coder):
             self._last_repetitive_warning_turn = 0
             self._last_repetitive_warning_severity = 0
 
-        context_parts = ['<context name="tool_usage_history" from="agent">']
+        context_parts = []
         context_parts.append("## Turn and Tool Call Statistics")
         context_parts.append(f"- Current turn: {self.turn_count + 1}")
         context_parts.append(f"- Total tool calls this turn: {self.num_tool_calls}")
@@ -1384,7 +1511,10 @@ class AgentCoder(Coder):
 
         if repetition_warning:
             ConversationService.get_manager(self).queue_message(
-                message_dict=dict(role="user", content=repetition_warning),
+                message_dict=dict(
+                    role="user",
+                    content=wrap_context("repetition", repetition_warning),
+                ),
                 tag=MessageTag.CUR,
                 hash_key=("repetition", "agent"),
                 mark_for_delete=0,
@@ -1393,8 +1523,7 @@ class AgentCoder(Coder):
                 force=True,
             )
 
-        context_parts.append("</context>")
-        return "\n".join(context_parts)
+        return wrap_context("tool_usage_history", "\n".join(context_parts))
 
     def _generate_write_context(self):
         if self.last_round_tools:
@@ -1404,13 +1533,11 @@ class AgentCoder(Coder):
             )
             if last_round_has_write:
                 context_parts = [
-                    '<context name="tool_usage_history" from="agent">',
                     "A file was just edited.",
                     "Review the diff to make sure that something of value was done.",
                     "Do not just leave placeholder content or partial implementations.",
-                    "</context>",
                 ]
-                return "\n".join(context_parts)
+                return wrap_context("tool_usage_history", "\n".join(context_parts))
         return ""
 
     def _add_file_to_context(self, file_path, explicit=False):
@@ -1473,7 +1600,7 @@ class AgentCoder(Coder):
 
         Override parent's method to disable implicit file mention handling in agent mode.
         Files should only be added via explicit tool commands
-        (`ResourceManager`).
+        (`ManageResources`).
         """
         pass
 
@@ -1489,11 +1616,12 @@ class AgentCoder(Coder):
         ConversationService.get_chunks(self).reset_message_tracker()
         self.agent_finished = False
         self.turn_count = 0
+        self.yield_check_iterations = 0
         return inp
 
     def wrap_user_input(self, inp):
-        if inp and not inp.startswith('<context name="user_input" from="agent">'):
-            inp = f'<context name="user_input" from="agent">\n{inp}\n</context>'
+        if inp and not is_harness_message(inp, "user_input"):
+            inp = wrap_context("user_input", inp)
 
         return inp
 
@@ -1502,10 +1630,8 @@ class AgentCoder(Coder):
         Generate a structured directory listing of the project file structure.
         Returns a formatted string representation of the directory tree.
         """
-        if not self.use_enhanced_context:
-            return None
         try:
-            result = '<context name="directoryStructure" from="agent">\n'
+            result = ""
             result += "## Project File Structure\n\n"
             result += (
                 "Below is a snapshot of this project's file structure at the current time. "
@@ -1565,8 +1691,7 @@ class AgentCoder(Coder):
 
             tree_lines = print_tree(tree, prefix="- ")
             result += "\n".join(tree_lines)
-            result += "\n</context>"
-            return result
+            return wrap_context("directoryStructure", result)
         except Exception as e:
             self.io.tool_error(f"Error generating directory structure: {str(e)}")
             return None
@@ -1582,21 +1707,52 @@ class AgentCoder(Coder):
             import os
 
             if not os.path.isfile(abs_path):
-                return """<context name="todo_list" from="agent">
-Todo list does not exist. Please update it with the `UpdateTodoList` tool.</context>"""
+                return wrap_context(
+                    "todo_list",
+                    "Todo list does not exist. Please update it with the `UpdateTodoList` tool.",
+                )
             content = self.io.read_text(abs_path)
             if content is None or not content.strip():
                 return None
 
             current_tasks = "\n".join(self.current_tasks)
-            result = '<context name="todo_list" from="agent">\n'
+            result = ""
             result += "## Current Active Tasks\n\n"
             result += f"```{current_tasks}```\n"
-            result += "</context>"
-            return result
+            return wrap_context("todo_list", result)
         except Exception as e:
             self.io.tool_error(f"Error generating todo list context: {str(e)}")
             return None
+
+    def get_creator_requirements_context(self):
+        """List importable packages for creator-written tools and commands.
+
+        Only emitted for creator-mode agents. Lists top-level modules from the
+        Python environment that is actually running cecli, regardless of the
+        project's requirements files.
+        """
+        from cecli.helpers.creator import requirements
+
+        config = getattr(self, "agent_config", {}) or {}
+        if not (config.get("creator_mode") or config.get("allow_external_paths")):
+            return None
+
+        discovery = requirements.packages_context()
+        if not discovery:
+            return None
+
+        environment, packages = discovery
+
+        result = "## Available Python Packages\n\n"
+        result += (
+            f"Top-level modules installed in the {environment} environment running cecli "
+            "are importable by custom tools and custom commands. Distribution names may "
+            "differ from import names:\n\n"
+        )
+        for start in range(0, len(packages), 8):
+            result += "- " + ", ".join(packages[start : start + 8]) + "\n"
+
+        return wrap_context("creator_requirements", result)
 
     def get_skills_context(self):
         """
@@ -1605,7 +1761,7 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
         Returns:
             Formatted context block string or None if no skills available
         """
-        if not self.use_enhanced_context or not self.skills_manager:
+        if not self.skills_manager:
             return None
         try:
             return self.skills_manager.get_skills_context()
@@ -1620,13 +1776,121 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
         Returns:
             Formatted context block string with skill contents or None if no skills available
         """
-        if not self.use_enhanced_context or not self.skills_manager:
+        if not self.skills_manager:
             return None
         try:
             return self.skills_manager.get_skills_content()
         except Exception as e:
             self.io.tool_error(f"Error generating skills content context: {str(e)}")
             return None
+
+    def get_browser_automation_context(self):
+        """
+        Generate a brief browser-harness usage context block.
+
+        Returns None when browser-harness is not installed.
+        """
+        from cecli.helpers.browser import is_browser_harness_available
+
+        if not is_browser_harness_available():
+            return None
+
+        result = "## Browser Automation\n\n"
+        result += (
+            "`browser-harness` drives a real Chrome/Chromium browser"
+            " over the Chrome DevTools Protocol (CDP)."
+            " It reads the Python program from stdin;"
+            " Run `browser-harness --help` for more information.\n\n"
+        )
+        result += AgentCoder._browser_harness_example()
+
+        return wrap_context("browser_automation", result)
+
+    @staticmethod
+    def _browser_harness_example():
+        """Return a browser-harness invocation for the shell that will run it.
+
+        Only bash has here-documents, so the example depends on which shell
+        actually executes the command: a bash heredoc on POSIX, a PowerShell
+        here-string when PowerShell is in control, and a pipeline under
+        cmd.exe. ``get_windows_parent_process_name`` is the same signal
+        ``run_cmd`` uses to decide whether a Windows command runs under
+        PowerShell, so the example matches real execution semantics.
+
+        A here-string cannot be nested inside ``powershell -Command "..."``
+        (PowerShell reports a missing ``'@`` terminator), so the cmd.exe form
+        pipes single-quoted strings instead of using a file or a heredoc.
+        """
+        if platform.system() != "Windows":
+            return "```bash\nbrowser-harness <<'PY'\nprint(page_info())\nPY\n```"
+
+        if get_windows_parent_process_name() in ("pwsh.exe", "powershell.exe"):
+            return "```powershell\n" "@'\n" "print(page_info())\n" "'@ | browser-harness\n" "```"
+
+        return (
+            "```bat\n"
+            "rem One-line program:\n"
+            "echo print(page_info()) | browser-harness\n"
+            "rem Multi-line program (one quoted string per line):\n"
+            "powershell -NoProfile -Command \"'import os','print(os.getcwd())' |"
+            ' browser-harness"\n'
+            "```"
+        )
+
+    def get_app_automation_context(self):
+        """
+        Generate a brief app-harness usage context block.
+
+        Returns None when app-harness and its bridge are not installed.
+        """
+        from cecli.helpers.app_harness import is_app_harness_available
+
+        if not is_app_harness_available():
+            return None
+
+        result = "## App Automation\n\n"
+        result += (
+            "`app-harness` drives native desktop apps through the accessibility tree."
+            " Reads Python from stdin to script these interfaces."
+            " Run `app-harness --help` for more information. \n\n"
+        )
+        result += AgentCoder._app_harness_example()
+
+        return wrap_context("app_automation", result)
+
+    @staticmethod
+    def _app_harness_example():
+        """Return an app-harness invocation for the shell that will run it."""
+        from cecli.helpers.app_harness.interop import is_wsl
+
+        if platform.system() != "Windows":
+            host_flag = "--host windows " if platform.system() == "Linux" and is_wsl() else ""
+            return (
+                "```bash\n"
+                f"app-harness {host_flag}--window \"<title>\" - <<'PY'\n"
+                "print(windows())\n"
+                "PY\n"
+                "```"
+            )
+
+        if get_windows_parent_process_name() in ("pwsh.exe", "powershell.exe"):
+            return (
+                "```powershell\n"
+                "@'\n"
+                "print(windows())\n"
+                '\'@ | app-harness --window "<title>" -\n'
+                "```"
+            )
+
+        return (
+            "```bat\n"
+            "rem One-line program:\n"
+            'echo print(windows()) | app-harness --window "<title>" -\n'
+            "rem Multi-line program (one quoted string per line):\n"
+            "powershell -NoProfile -Command \"'import os','print(os.getcwd())' |"
+            ' app-harness --window "<title>" -"\n'
+            "```"
+        )
 
     def get_servers_context(self):
         """
@@ -1640,8 +1904,6 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
         Returns:
             Formatted context block string or None if no servers available
         """
-        if not self.use_enhanced_context:
-            return None
         try:
             if not self.mcp_manager:
                 return None
@@ -1673,8 +1935,7 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
                 server.name for server in all_servers if server.name not in connected_server_names
             ]
 
-            result = '<context name="servers" from="agent">\n'
-            result += "## Connected MCP Servers\n\n"
+            result = "## Connected MCP Servers\n\n"
 
             if active_servers:
                 result += f"Active ({len(active_servers)}):\n"
@@ -1697,20 +1958,17 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
             if not active_servers and not inactive_servers and not disconnected_servers:
                 result += "No MCP servers currently available.\n\n"
 
-            result += "</context>"
-            return result
+            return wrap_context("servers", result)
         except Exception as e:
             self.io.tool_error(f"Error generating servers context: {str(e)}")
             return None
 
     def get_orchestration_context(self):
         """
-        Generate a context block for the Orchestrate tool if allowed.
+        Generate a context block for the Script tool if allowed.
 
-        Only returns content if ``allow_orchestration`` is enabled in the agent config.
+        Only returns content if ``allow_scripting`` is enabled in the agent config.
         """
-        if not self.use_enhanced_context:
-            return None
 
         try:
             from cecli.helpers.orchestration import build_orchestration_context_block
@@ -1729,17 +1987,19 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
             Formatted context block string with sub-agent names and descriptions,
             or None if no sub-agents are registered or if called from a sub-agent.
         """
-        if not self.use_enhanced_context:
-            return None
         if hasattr(self, "parent_uuid") and self.parent_uuid:
             return None
         try:
             registry = AgentService.get_registry()
+            # Workflow agents live in isolated trees; the primary must not see
+            # them as delegatable sub-agent types.
+            registry = {
+                name: config for name, config in registry.items() if not name.startswith("wf:")
+            }
             if not registry:
                 return None
 
-            result = '<context name="sub_agents" from="agent">\n'
-            result += "## Available Sub-Agents\n\n"
+            result = "## Available Sub-Agents\n\n"
             result += f"Found {len(registry)} registered sub-agent(s) types:\n\n"
 
             for name, config in sorted(registry.items()):
@@ -1751,8 +2011,7 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
 
             result += "Use the `Delegate` tool with the sub-agent type to delegate tasks.\n"
             result += "Use the `Yield` tool to wait for responses for all child sub agents.\n"
-            result += "</context>"
-            return result
+            return wrap_context("sub_agents", result)
         except Exception as e:
             self.io.tool_error(f"Error generating sub-agents context: {str(e)}")
             return None
@@ -1765,9 +2024,11 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
         independent sub-agents. The independent ones are those reachable via
         the ``Broadcast`` tool.
 
-        Finished/errored sub-agents are excluded. Returns None if there are no
-        active sub-agents, if enhanced context is disabled, or if the caller is
-        a sub-agent without nested delegation enabled.
+        Finished/errored sub-agents are excluded. Agents inside a workflow tree
+        see every active agent in that tree rather than only their own children.
+        Returns None if there are no active sub-agents, if enhanced context is
+        disabled, or if the caller is a sub-agent without nested delegation
+        enabled.
 
         The primary agent and calling agent's own identity are deliberately not
         included here — they live in ``get_environment_info()`` (a static block)
@@ -1777,8 +2038,6 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
         This is used by ConversationChunks.add_sub_agent_states() to provide
         the model with visibility into active sub-agent states.
         """
-        if not self.use_enhanced_context:
-            return None
 
         # Sub-agents should only see sub-agent states when nested delegation is enabled
         if hasattr(self, "parent_uuid") and self.parent_uuid:
@@ -1791,53 +2050,70 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
             from cecli.helpers.agents.service import SubAgentStatus
 
             originator_uuid = str(self.uuid)
+            visible_uuids = AgentTree.get_visible_uuids(originator_uuid)
+            workflow_root = AgentTree.get_workflow_root(originator_uuid)
 
-            # Dependent children are the coder's direct children.
-            children = service.get_children(self)
-            dependent_children = [
-                info
-                for info in children
-                if not info.independent
-                and info.status not in (SubAgentStatus.FINISHED, SubAgentStatus.ERROR)
-            ]
+            if workflow_root is not None:
+                # Inside a workflow tree, every active agent in that tree is
+                # visible: the workflow root, its children and their descendants.
+                dependent_children = [
+                    info
+                    for info in service.sub_agents.values()
+                    if str(info.coder.uuid) != originator_uuid
+                    and str(info.coder.uuid) in visible_uuids
+                    and not info.detached
+                    and info.status not in (SubAgentStatus.FINISHED, SubAgentStatus.ERROR)
+                ]
+                independent_agents = []
+            else:
+                # Outside a workflow tree, dependent agents are the coder's
+                # direct children; independent agents are the others reachable
+                # through Broadcast in the same visibility domain.
+                children = service.get_children(self)
+                dependent_children = [
+                    info
+                    for info in children
+                    if not info.independent
+                    and not info.detached
+                    and str(info.coder.uuid) in visible_uuids
+                    and info.status not in (SubAgentStatus.FINISHED, SubAgentStatus.ERROR)
+                ]
 
-            # Independent agents aren't all direct children, so iterate over
-            # every active sub-agent reachable via the Broadcast tool and dedupe
-            # against the dependent children already captured above.
-            dependent_uuids = {info.coder.uuid for info in dependent_children}
-            independent_agents = []
-            seen = set()
-            for info in service.sub_agents.values():
-                if (
-                    info.independent
-                    and str(info.coder.uuid) != originator_uuid
-                    and info.status not in (SubAgentStatus.ERROR,)
-                    and info.coder.uuid not in dependent_uuids
-                    and info.coder.uuid not in seen
-                ):
-                    seen.add(info.coder.uuid)
-                    independent_agents.append(info)
+                dependent_uuids = {info.coder.uuid for info in dependent_children}
+                independent_agents = []
+                seen = set()
+                for info in service.sub_agents.values():
+                    if (
+                        info.independent
+                        and not info.detached
+                        and str(info.coder.uuid) != originator_uuid
+                        and str(info.coder.uuid) in visible_uuids
+                        and info.status not in (SubAgentStatus.ERROR,)
+                        and info.coder.uuid not in dependent_uuids
+                        and info.coder.uuid not in seen
+                    ):
+                        seen.add(info.coder.uuid)
+                        independent_agents.append(info)
 
             if not dependent_children and not independent_agents:
                 return None
 
-            result = '<context name="sub_agent_states" from="agent">\n'
-            result += "## Active Sub-Agent Instances\n\n"
-            result += f"Found {len(dependent_children) + len(independent_agents)} active sub-agent(s):\n\n"
+            result = ""
+            result += f"Found {len(dependent_children) + len(independent_agents)} existing sub-agent(s):\n\n"
 
             if dependent_children:
+                result += "## Child Sub-Agent Instances\n"
+
                 for info in dependent_children:
                     line = f"- {info.name} ({info.coder.uuid}, {info.status.value})"
                     if info.error:
                         line += f" - Error: {info.error}"
                     result += line + "\n"
 
+                result += "\n"
+
             if independent_agents:
                 result += "## Independent Sub-Agent Instances\n"
-                result += (
-                    "Communicate bi-directionally with these sub-agents using the "
-                    "`Broadcast` tool:\n\n"
-                )
 
                 for info in independent_agents:
                     line = f"- {info.name} ({info.coder.uuid}, {info.status.value})"
@@ -1845,8 +2121,14 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
                         line += f" - Error: {info.error}"
                     result += line + "\n"
 
-            result += "</context>"
-            return result
+                result += "\n"
+
+            result += (
+                "Communicate bi-directionally with these sub-agents using the "
+                "`Broadcast` tool:\n\n"
+            )
+
+            return wrap_context("sub_agent_states", result)
 
         except Exception as e:
             self.io.tool_error(f"Error generating sub-agent states: {str(e)}")
@@ -1858,10 +2140,14 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
 
         Emits a roster of active commands (keeping command keys in context)
         plus any new incremental output. Output that has been paged to disk is
-        advertised by command key and read on demand through ``ResourceManager``
+        advertised by command key and read on demand through ``ManageResources``
         paging.
         """
-        command_info = BackgroundCommandManager.list_background_commands()
+        command_info = {
+            command_key: info
+            for command_key, info in BackgroundCommandManager.list_background_commands().items()
+            if info.get("consumed_at") is None
+        }
 
         if not command_info:
             return ""
@@ -1891,15 +2177,16 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
             output += f"\nNew output ({command_key}):\n{cmd_output}\n"
 
         if paged_keys:
-            output += "\nPaged output is available via `ResourceManager` (up to 3 pages):\n"
+            output += "\nPaged output is available via `ManageResources` (up to 3 pages):\n"
             for command_key in paged_keys:
                 output += f'{{"paging": [{{"target": "{command_key}", "page": 1}}]}}\n'
 
         # Clean up stale (finished) background commands after reading their output
+        # Mark finished commands consumed so they stay out of future injections
+        # while remaining visible to the CLI pane until their TTL expires.
         for command_key, info in command_info.items():
             if not info.get("running", False):
-                BackgroundCommandManager.stop_background_command(command_key)
-
+                BackgroundCommandManager.mark_consumed(command_key)
         return output
 
     def get_background_command_state(self):
@@ -1925,10 +2212,10 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
         Generate a git status context block for repository information.
         Returns a formatted string with git branch, status, and recent commits.
         """
-        if not self.use_enhanced_context or not self.repo:
+        if not self.repo:
             return None
         try:
-            result = '<context name="gitStatus" from="agent">\n'
+            result = ""
             result += "## Git Repository Status\n\n"
             result += "This is a snapshot of the git status at the current time.\n"
             try:
@@ -2007,30 +2294,33 @@ Todo list does not exist. Please update it with the `UpdateTodoList` tool.</cont
                     result += f"{short_hash} {message}\n"
             except Exception:
                 result += "Unable to get recent commits\n"
-            result += "</context>"
-            return result
+            return wrap_context("gitStatus", result)
         except Exception as e:
             self.io.tool_error(f"Error generating git status: {str(e)}")
             return None
 
-    def cmd_context_blocks(self, args=""):
-        """
-        Toggle enhanced context blocks feature.
-        """
-        self.use_enhanced_context = not self.use_enhanced_context
-        if self.use_enhanced_context:
-            self.io.tool_output(
-                "Enhanced context blocks are now ON - directory structure and git status will be"
-                " included."
-            )
-            self.tokens_calculated = False
-            self.context_blocks_cache = {}
-        else:
-            self.io.tool_output(
-                "Enhanced context blocks are now OFF - directory structure and git status will not"
-                " be included."
-            )
-            self.context_block_tokens = {}
-            self.context_blocks_cache = {}
-            self.tokens_calculated = False
-        return True
+    def _todo_list_is_complete(self):
+        """Return True when a todo list exists and has no unfinished tasks."""
+        try:
+            todo_path = self.abs_root_path(self.local_agent_folder("todo.txt"))
+
+            if not os.path.isfile(todo_path):
+                return False
+
+            content = self.io.read_text(todo_path) or ""
+        except Exception:
+            return False
+
+        task_lines = [line.strip() for line in content.splitlines() if line.strip()]
+        has_tasks = any(line.startswith(("✓ ", "○ ", "→ ")) for line in task_lines)
+        has_remaining = any(line.startswith(("○ ", "→ ")) for line in task_lines)
+
+        return has_tasks and not has_remaining
+
+    async def _reap_finished_sub_agents(self):
+        """Reap finished sub-agents that have ``auto_reap`` enabled."""
+        try:
+            service = AgentService.get_instance(self)
+            await service.reap_all_finished_agents(parent=service.get_parent(self))
+        except Exception:
+            logger.warning("Failed to reap finished sub-agents", exc_info=True)

@@ -36,7 +36,7 @@ class ConversationFiles:
         self._file_context_versions: Dict[str, int] = {}
         self._file_stub_contents: Dict[str, str] = {}
         self._file_to_message_id: Dict[str, str] = {}
-        self._image_files: Dict[str, bool] = {}
+        self._media_files: Dict[str, str] = {}
         self._numbered_contexts: Dict[str, List[Tuple[int, int]]] = {}
         self._last_merged_ranges: Dict[str, List[Tuple[int, int]]] = {}
         self._emitted_contexts: Dict[str, List[Tuple[int, int]]] = (
@@ -217,6 +217,14 @@ class ConversationFiles:
 
         return current_mtime > cached_mtime
 
+    def is_tracked(self, fname: str) -> bool:
+        """Whether the conversation already carries this file's contents.
+
+        Only tracked files have a baseline the diffs are relative to; a file
+        that was never in context must not be added just to report an edit.
+        """
+        return os.path.abspath(fname) in self._file_contents_original
+
     def generate_diff(self, fname: str) -> Optional[str]:
         """
         Generate diff between cached content and current file content.
@@ -234,6 +242,7 @@ class ConversationFiles:
         # Read current content using coder.io.read_text()
         coder = self.get_coder()
         rel_fname = coder.get_rel_fname(fname)
+        current_mtime = os.path.getmtime(abs_fname) if os.path.exists(abs_fname) else 0
         try:
             current_content = coder.io.read_text(abs_fname, silent=True)
             if coder.hashlines:
@@ -244,6 +253,9 @@ class ConversationFiles:
         # Check if current_content is None (file doesn't exist or can't be read)
         if current_content is None:
             return None
+
+        # Record the mtime we just read so has_file_changed() stops re-reading the file
+        self._file_timestamps[abs_fname] = current_mtime
 
         # Get the last snapshot (use file cache as fallback for backward compatibility)
         snapshot_content = self._file_contents_snapshot.get(
@@ -263,18 +275,21 @@ class ConversationFiles:
             context_lines=3,
         )
 
-        # If there's a diff, update the last snapshot with current content
+        # If there's a diff, update the snapshot and invalidate cached read ranges.
         if diff_text.strip():
             self._file_contents_snapshot[abs_fname] = current_content
+            self.invalidate_file_context(abs_fname)
 
         return diff_text if diff_text.strip() else None
 
-    def update_file_diff(self, fname: str) -> Optional[str]:
+    def update_file_diff(self, fname: str, queue: bool = False) -> Optional[str]:
         """
         Update diff for file and add diff message to conversation.
 
         Args:
             fname: Absolute file path
+            queue: Defer insertion to the next prompt rebuild so the message
+                lands after the tool result that caused the edit
 
         Returns:
             Diff string or None if no changes
@@ -319,11 +334,16 @@ class ConversationFiles:
                 ),
             }
 
-            ConversationService.get_manager(coder).add_message(
+            message_kwargs = dict(
                 message_dict=diff_message,
                 tag=MessageTag.DIFFS,
                 hash_key=("file_diff_user", rel_fname, content_hash),
             )
+            manager = ConversationService.get_manager(coder)
+            if queue:
+                manager.queue_message(**message_kwargs)
+            else:
+                manager.add_message(**message_kwargs)
 
         return diff
 
@@ -405,30 +425,28 @@ class ConversationFiles:
             self._file_stub_contents.pop(abs_fname, None)
             self._file_json_contents.pop(abs_fname, None)
             self._file_to_message_id.pop(abs_fname, None)
-            self._image_files.pop(abs_fname, None)
+            self._media_files.pop(abs_fname, None)
             self._emitted_contexts.pop(abs_fname, None)
             if clear_contexts:
                 self._numbered_contexts.pop(abs_fname, None)
 
-    def add_image_file(self, fname: str) -> None:
-        """
-        Track an image file.
-
-        Args:
-            fname: Absolute file path of image
-        """
+    def add_media_file(self, fname: str, kind: str = "image") -> None:
+        """Track a non-text file and the modality it was sent as."""
         abs_fname = os.path.abspath(fname)
-        self._image_files[abs_fname] = True
+        self._media_files[abs_fname] = kind
+
+    def remove_media_file(self, fname: str) -> None:
+        """Remove a non-text file from tracking."""
+        abs_fname = os.path.abspath(fname)
+        self._media_files.pop(abs_fname, None)
+
+    def add_image_file(self, fname: str) -> None:
+        """Backward-compatible alias for :meth:`add_media_file`."""
+        self.add_media_file(fname, "image")
 
     def remove_image_file(self, fname: str) -> None:
-        """
-        Remove an image file from tracking.
-
-        Args:
-            fname: Absolute file path of image
-        """
-        abs_fname = os.path.abspath(fname)
-        self._image_files.pop(abs_fname, None)
+        """Backward-compatible alias for :meth:`remove_media_file`."""
+        self.remove_media_file(fname)
 
     def get_all_tracked_files(self) -> set:
         """
@@ -438,8 +456,8 @@ class ConversationFiles:
             Set of all tracked file paths
         """
         regular_files = set(self._file_contents_original.keys())
-        image_files = set(self._image_files.keys())
-        return regular_files.union(image_files)
+        media_files = set(self._media_files.keys())
+        return regular_files.union(media_files)
 
     def update_file_context(
         self, file_path: str, start_line: int, end_line: int, auto_remove=True
@@ -511,6 +529,19 @@ class ConversationFiles:
                 return (merged_start, merged_end)
 
         return (start_line, end_line)  # fallback
+
+    def invalidate_file_context(self, file_path: str) -> None:
+        """Discard cached ReadFile ranges after a file edit.
+
+        Cached ranges are numeric line intervals. An edit can change the lines
+        inside a range or shift every later range, so the whole per-file range
+        cache is discarded instead of trying to remap offsets.
+        """
+        abs_fname = os.path.abspath(file_path)
+        self._numbered_contexts.pop(abs_fname, None)
+        self._last_merged_ranges.pop(abs_fname, None)
+        self._emitted_contexts.pop(abs_fname, None)
+        self._file_context_versions.pop(abs_fname, None)
 
     def push_range(self, file_path: str, ranges: List[Tuple[int, int]]) -> None:
         """

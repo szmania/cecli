@@ -83,7 +83,11 @@ def attach_debug_thread_monitor(argv=None):
     in argv. A debug value supplied only by a config file is not known this
     early and is handled once args are parsed.
     """
-    env_override = os.getenv("CECLI_DEBUG_THREAD_LOG", "").lower() in ("1", "true", "yes")
+    env_override = os.getenv("CECLI_DEBUG_THREAD_LOG", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     env_debug = os.getenv("CECLI_DEBUG", "").lower() in ("1", "true", "yes")
 
     if argv is None:
@@ -162,6 +166,7 @@ def convert_yaml_to_json_string(value, config_file_value=None):
 # the same option, so CLI keys win per-key while file-only keys are preserved.
 YAML_TO_JSON_ARG_KEYS = {
     "agent_config": "agent-config",
+    "browser": "browser",
     "tui_config": "tui-config",
     "mcp_servers": "mcp-servers",
     "custom": "custom",
@@ -170,7 +175,10 @@ YAML_TO_JSON_ARG_KEYS = {
     "hooks": "hooks",
     "workspaces": "workspaces",
     "model_providers": "model-providers",
+    "decisions": "decisions",
     "server_config": "server-config",
+    "workflows": "workflows",
+    "scheduler": "scheduler",
 }
 
 
@@ -329,7 +337,8 @@ async def check_gitignore(git_root, io, ask=True):
     if ask:
         io.tool_output("You can skip this check with --no-gitignore")
         if not await io.confirm_ask(
-            f"Add {', '.join(patterns_to_add)} to .gitignore (recommended)?", acknowledge=True
+            f"Add {', '.join(patterns_to_add)} to .gitignore (recommended)?",
+            acknowledge=True,
         ):
             return
     content += "\n".join(patterns_to_add) + "\n"
@@ -503,7 +512,9 @@ async def sanity_check_repo(repo, io):
         io.tool_output("You may be able to convert your repo: git update-index --index-version=2")
         io.tool_output("Or run cecli --no-git to proceed without using git.")
         await io.offer_url(
-            urls.git_index_version, "Open documentation url for more info?", acknowledge=True
+            urls.git_index_version,
+            "Open documentation url for more info?",
+            acknowledge=True,
         )
         return False
     io.tool_error("Unable to read git repository, it may be corrupt?")
@@ -574,10 +585,98 @@ def custom_tracer(frame, event, arg):
     return custom_tracer
 
 
+def ensure_scripts_on_path():
+    """Prepend this interpreter's script directory so harness CLIs resolve."""
+
+    import sysconfig
+
+    candidates = []
+    scripts = sysconfig.get_path("scripts")
+    if scripts:
+        candidates.append(Path(scripts))
+
+    if sys.executable:
+        candidates.append(Path(sys.executable).parent)
+
+    entries = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    known = {os.path.normcase(os.path.normpath(entry)) for entry in entries}
+
+    additions = []
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+
+        key = os.path.normcase(os.path.normpath(str(candidate)))
+        if key in known:
+            continue
+
+        known.add(key)
+        additions.append(str(candidate))
+
+    if additions:
+        os.environ["PATH"] = os.pathsep.join(additions + entries)
+
+
 def main(argv=None, input=None, output=None, force_git_root=None, return_coder=False):
+    ensure_scripts_on_path()
+    # Keep git from launching a pager that waits for input nobody can provide.
+    os.environ["GIT_PAGER"] = "cat"
+
+    # Fedora Remix (and some images) set NO_AT_BRIDGE=1, which hides every GTK
+    # app from AT-SPI; child processes inherit this, so GUI apps the agent
+    # launches stay reachable by app-harness.
+    os.environ["NO_AT_BRIDGE"] = "0"
+
+    # Child Python processes should emit UTF-8 regardless of the host codepage.
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+
     from cecli.signals import ReloadProgramSignal
 
     attach_debug_thread_monitor(argv)
+
+    desktop_bridge = False
+
+    if "--acp" in (sys.argv[1:] if argv is None else argv):
+        from cecli.helpers.server.acp.agent import AcpAgent, get_agent, set_agent
+
+        cli_args = sys.argv[1:] if argv is None else argv
+        desktop_options = None
+        if "--desktop-bridge" in cli_args:
+            from cecli.helpers.desktop.host import (
+                DesktopAgentLink,
+                parse_desktop_args,
+                start_desktop_bridge,
+            )
+
+            desktop_options, cli_args = parse_desktop_args(cli_args)
+
+        if desktop_options is not None:
+            # The desktop's onboarding wizard configures the model over HTTP in
+            # this same process; tell startup to wait for it instead of exiting.
+            desktop_bridge = True
+            desktop_link = DesktopAgentLink()
+            set_agent(AcpAgent(desktop_link.transport))
+            start_desktop_bridge(desktop_link, desktop_options)
+
+        if argv is None:
+            sys.argv = [sys.argv[0], *cli_args]
+        else:
+            argv = cli_args
+
+        acp_agent = get_agent()
+        import signal
+
+        def _handle_termination(signum, frame):
+            acp_agent.request_termination()
+            raise SystemExit(128 + signum)
+
+        for _sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)):
+            if _sig is not None:
+                signal.signal(_sig, _handle_termination)
+        cwd = acp_agent.bootstrap()
+        if cwd is None:
+            return 0
+        os.chdir(cwd)
 
     # Tracks the coder instance from a ReloadProgramSignal so the new
     # main_async() can pass it as from_coder to Coder.create(), preserving
@@ -596,6 +695,7 @@ def main(argv=None, input=None, output=None, force_git_root=None, return_coder=F
                             force_git_root,
                             return_coder,
                             from_coder=reload_from_coder,
+                            desktop_bridge=desktop_bridge,
                         ),
                         loop_factory=asyncio.SelectorEventLoop,
                     )
@@ -607,6 +707,7 @@ def main(argv=None, input=None, output=None, force_git_root=None, return_coder=F
                     force_git_root,
                     return_coder,
                     from_coder=reload_from_coder,
+                    desktop_bridge=desktop_bridge,
                 )
             )
         except ReloadProgramSignal as sig:
@@ -628,6 +729,7 @@ async def main_async(
     force_git_root=None,
     return_coder=False,
     from_coder=None,
+    desktop_bridge=False,
 ):
     import logging
 
@@ -642,9 +744,18 @@ async def main_async(
     from cecli.deprecated_args import handle_deprecated_model_args
     from cecli.format_settings import format_settings, scrub_sensitive_info
     from cecli.helpers import config_utils
+    from cecli.helpers.agents.overrides import refresh_agent_overrides
     from cecli.helpers.conversation import ConversationService, MessageTag
     from cecli.helpers.copypaste import ClipboardWatcher
     from cecli.helpers.file_searcher import handle_core_files
+    from cecli.helpers.key_detection import detect_api_keys, register_api_keys
+    from cecli.helpers.mxc import bootstrap as mxc_bootstrap
+    from cecli.helpers.workspaces.config import (
+        find_active_workspace_name,
+        load_workspace_config,
+        resolve_workspace_config,
+        workspace_layout,
+    )
     from cecli.history import ChatSummary
     from cecli.hooks import HookService
     from cecli.io import InputOutput
@@ -674,22 +785,47 @@ async def main_async(
     # before our deep-merge code can run.
     all_config_paths = [
         str(Path.home() / ".cecli" / "conf.yml"),
+        str(Path.home() / ".cecli" / ".cecli.conf.yml"),
         str(Path.home() / ".cecli.conf.yml"),
         str(Path(".cecli.conf.yml")),
     ]
+    if os.environ.get("CECLI_CONFIG_FILE"):
+        cfg_env = os.environ.get("CECLI_CONFIG_FILE")
+        if cfg_env not in all_config_paths:
+            all_config_paths.append(cfg_env)
     if git_root:
-        all_config_paths.append(str(Path(git_root) / ".cecli.conf.yml"))
+        git_conf = str(Path(git_root) / ".cecli.conf.yml")
+
+        if git_conf not in all_config_paths:
+            all_config_paths.append(git_conf)
+
+    # ── creator.yml files: highest config-file precedence (still below CLI) ──
+    # Global ~/.cecli/creator.yml first, then the project-local
+    # <git_root or cwd>/.cecli/creator.yml on top (local wins).
+    if git_root:
+        creator_local = str(Path(git_root) / ".cecli" / "creator.yml")
+
+    else:
+        creator_local = str(Path(".cecli/creator.yml"))
+
+    creator_yml_files = [str(Path.home() / ".cecli" / "creator.yml"), creator_local]
+
+    for path in creator_yml_files:
+        if path not in all_config_paths:
+            all_config_paths.append(path)
 
     conf_yml_files = [
         p for p in all_config_paths if p.endswith("conf.yml") and not p.endswith(".cecli.conf.yml")
     ]
+
     cecli_conf_yml_files = [p for p in all_config_paths if p.endswith(".cecli.conf.yml")]
 
-    # ── Read and merge ALL config files as YAML upfront ─────────────────
+    # ── Read and merge ALL config files as YAML upfront ──────────────────
     # Decode all files as YAML, shallow-merge .cecli/conf.yml, then
-    # deep-merge .cecli.conf.yml on top for a fully resolved config dict.
+    # deep-merge .cecli.conf.yml and creator.yml on top for a fully
+    # resolved config dict.
     merged_config = config_utils.read_and_merge_all_configs(
-        all_config_paths, conf_yml_files, cecli_conf_yml_files
+        all_config_paths, conf_yml_files, cecli_conf_yml_files, creator_yml_files
     )
 
     # Write merged config to a temp YAML file so configargparse can
@@ -711,22 +847,45 @@ async def main_async(
     # values from .cecli.conf.yml which were previously ignored).
     loaded_dotenvs = load_dotenv_files(git_root, args.env_file, args.encoding)
     args, unknown = parser.parse_known_args(argv)
+    args.desktop_bridge = desktop_bridge
     os.unlink(_tmp_cfg)
 
-    if args.workspaces or args.workspace_name:
-        from cecli.helpers.workspaces.config import (
-            find_active_workspace_name,
-            load_workspace_config,
-            workspace_layout,
-        )
+    if args.acp:
+        from cecli.helpers.server.acp.agent import get_agent
+
+        if not get_agent().launched:
+            # Set by a config file or CECLI_ACP, too late: the client's first
+            # session/new has to pick the project before any config is read
+            print(
+                "Ignoring the acp setting: pass --acp on the command line",
+                file=sys.stderr,
+            )
+            args.acp = False
+
+    if args.acp:
+        # The ACP client owns stdin/stdout: plain linear output, no TUI or prompts
+        args.tui = False
+        args.linear_output = True
+        args.fancy_input = False
+        args.pretty = False
+        if args.map_tokens is None:
+            args.map_tokens = 0
+
+    if args.workspaces:
+        # Interpolate environment variables in the workspaces argument
+        args.workspaces = interpolate_env_vars(args.workspaces)
+
+    ws_config_arg = convert_yaml_to_json_string(args.workspaces) if args.workspaces else None
+
+    # Workspaces can also be defined by the local ``.cecli.workspaces.yml`` or
+    # global ``~/.cecli/workspaces.yml`` files, without any workspace flags.
+    workspace_conf = resolve_workspace_config(ws_config_arg)
+    workspace_configured = bool(args.workspaces or args.workspace_name or workspace_conf)
+
+    if workspace_configured:
         from cecli.helpers.workspaces.subagents import register_workspace_subagents
         from cecli.helpers.workspaces.workspace import WorkspaceManager
 
-        # Interpolate environment variables in the workspaces argument
-        if args.workspaces:
-            args.workspaces = interpolate_env_vars(args.workspaces)
-
-        ws_config_arg = convert_yaml_to_json_string(args.workspaces) if args.workspaces else None
         ws_name = args.workspace_name or find_active_workspace_name(ws_config_arg)
         if ws_name:
             config = load_workspace_config(ws_config_arg, name=ws_name)
@@ -796,14 +955,33 @@ async def main_async(
                 convert_yaml_to_json_string(getattr(args, arg_name), config_file_value),
             )
 
-    # Interpolate environment variables in all string arguments
+    # ── Interpolate environment variables in all string arguments ──
     for key, value in vars(args).items():
         if isinstance(value, str):
             setattr(args, key, interpolate_env_vars(value))
         elif isinstance(value, list):
             setattr(
-                args, key, [interpolate_env_vars(v) if isinstance(v, str) else v for v in value]
+                args,
+                key,
+                [interpolate_env_vars(v) if isinstance(v, str) else v for v in value],
             )
+
+    # ── Workflows config plumbing (consumers wired in later phases) ──
+    # A malformed workflows file must never crash startup: fall back to [].
+    try:
+        from cecli.helpers.workflows import load_workflows
+
+        _workflows = load_workflows(
+            config_arg=args.workflows,
+            merged_config=merged_config,
+            git_root=git_root,
+            include_defaults=getattr(args, "auto_memory", True),
+        )
+    except Exception as exc:
+        logging.warning("Failed to load workflows config: %s", exc)
+
+        _workflows = []
+    args._workflows = _workflows
 
     if args.debug:
         global log_file
@@ -838,14 +1016,38 @@ async def main_async(
         args.tool_warning_color = "#FFA500"
         args.assistant_output_color = "blue"
         args.code_theme = "default"
+    from cecli.helpers.approvals import ApprovalMode, parse_policy
+
+    policy = parse_policy(
+        getattr(args, "security_config", None),
+        mode=getattr(args, "approval_mode", None),
+        yes_always=args.yes_always,
+        yes_always_commands=args.yes_always_commands,
+    )
+    args.approvals_policy = policy
+
+    if policy.mode is ApprovalMode.YOLO:
+        args.yes_always = True
+        args.yes_always_commands = True
+    elif policy.mode is ApprovalMode.AUTO and policy.explicit:
+        args.yes_always = True
+    elif policy.explicit:
+        args.yes_always = False
+        args.yes_always_commands = False
     if return_coder and args.yes_always is None:
         args.yes_always = True
     if args.yes_always_commands:
         args.yes_always = True
     editing_mode = "VI" if args.vim else "EMACS"
 
+    io_class = InputOutput
+    if args.acp:
+        from cecli.helpers.server.acp.agent.io import AcpInputOutput
+
+        io_class = AcpInputOutput
+
     def get_io(pretty):
-        return InputOutput(
+        io = io_class(
             pretty,
             args.yes_always,
             args.input_history_file,
@@ -873,12 +1075,27 @@ async def main_async(
             notification_bell=args.notification_bell,
             verbose=args.verbose,
             show_spinner=args.spinner,
+            render_markdown=args.markdown,
         )
+        io.approvals = args.approvals_policy
+        return io
 
     validate_tui_args(args)
     output_queue = None
     input_queue = None
     pre_init_io = get_io(args.pretty)
+
+    if getattr(args, "security_config", None):
+        try:
+            await asyncio.to_thread(
+                mxc_bootstrap.ensure_executor_from_security_config,
+                args.security_config,
+                io=pre_init_io,
+                verbose=args.verbose,
+            )
+        except Exception as exc:
+            pre_init_io.tool_warning(f"MXC setup failed: {exc}")
+
     # Check if we're in "send message and exit" mode to skip non-essential initialization
     suppress_pre_init = (
         args.message or args.message_file or args.apply_clipboard_edits or args.terminal_setup
@@ -893,6 +1110,7 @@ async def main_async(
                 args.tui = True
                 args.linear_output = True
                 io, output_queue, input_queue = create_tui_io(args, editing_mode)
+                io.approvals = args.approvals_policy
                 supress_tui = False
             except ImportError as e:
                 print("Error: --tui requires 'textual' package")
@@ -913,6 +1131,10 @@ async def main_async(
                 raise err
             io = get_io(False)
             io.tool_warning("Terminal does not support pretty output (UnicodeDecodeError)")
+    if args.acp:
+        from cecli.helpers.server.acp.agent import get_agent
+
+        get_agent().start()
     if args.set_env:
         for env_setting in args.set_env:
             try:
@@ -952,6 +1174,16 @@ async def main_async(
             "--openai-organization-id is deprecated, use --set-env OPENAI_ORGANIZATION=<value>"
         )
         os.environ["OPENAI_ORGANIZATION"] = args.openai_organization_id
+
+    # ── Secret registry ────────────────────────────────────────────────
+    # Everything the LLM is sent goes through BaseMessage.to_dict(), which
+    # blanks any string registered here. Both the merged config (including
+    # $VAR references it resolves against the environment) and the now fully
+    # populated environment are scanned at this point.
+    registered_secrets = register_api_keys(detect_api_keys(merged_config))
+
+    if args.verbose and registered_secrets:
+        io.tool_output(f"Registered {len(registered_secrets)} secret(s) for redaction")
     if args.verbose:
         for fname in loaded_dotenvs:
             io.tool_output(f"Loaded {fname}")
@@ -1012,7 +1244,14 @@ async def main_async(
     if args.git and not force_git_root and git is not None and not suppress_pre_init:
         right_repo_root = guessed_wrong_repo(pre_init_io, git_root, fnames, git_dname)
         if right_repo_root:
-            return await main_async(argv, input, output, right_repo_root, return_coder=return_coder)
+            return await main_async(
+                argv,
+                input,
+                output,
+                right_repo_root,
+                return_coder=return_coder,
+                desktop_bridge=desktop_bridge,
+            )
 
     if (args.check_update or args.upgrade) and not args.just_check_update and not suppress_pre_init:
         await check_version(pre_init_io, verbose=args.verbose, upgrade=args.upgrade)
@@ -1047,6 +1286,24 @@ async def main_async(
         except json.JSONDecodeError as e:
             io.tool_error(f"Failed to parse --model-providers JSON: {e}")
 
+    if args.decisions:
+        from cecli.helpers import decisions
+
+        try:
+            decisions_config = json.loads(args.decisions)
+        except json.JSONDecodeError as e:
+            io.tool_error(f"Failed to parse --decisions JSON: {e}")
+        else:
+            try:
+                configured = decisions.configure(decisions_config)
+            except ValueError as e:
+                io.tool_error(f"Invalid --decisions config: {e}")
+            else:
+                if configured and args.verbose:
+                    io.tool_output(
+                        f"Decisions endpoint ({configured.api}): {configured.endpoint_url}"
+                    )
+
     if args.list_models:
         models.print_matching_models(io, args.list_models)
         return await graceful_exit(None)
@@ -1078,6 +1335,7 @@ async def main_async(
         weak_model_obj = models.Model(
             args.weak_model,
             weak_model=False,
+            role="weak",
             verbose=args.verbose,
             io=io,
             retries=args.retries,
@@ -1089,6 +1347,7 @@ async def main_async(
         editor_model_obj = models.Model(
             args.editor_model,
             editor_model=False,
+            role="editor",
             verbose=args.verbose,
             io=io,
             retries=args.retries,
@@ -1100,6 +1359,7 @@ async def main_async(
         agent_model_obj = models.Model(
             args.agent_model,
             agent_model=False,
+            role="agent",
             verbose=args.verbose,
             io=io,
             retries=args.retries,
@@ -1114,6 +1374,8 @@ async def main_async(
         if await offer_openrouter_oauth(io):
             if os.environ.get("OPENROUTER_API_KEY"):
                 io.tool_output("OpenRouter successfully connected.")
+                # The oauth flow mints a key after the startup scan ran.
+                register_api_keys(detect_api_keys(merged_config))
             else:
                 io.tool_error(
                     "OpenRouter authentication seemed successful, but the key is still missing."
@@ -1124,7 +1386,9 @@ async def main_async(
                 f"Unable to proceed without an OpenRouter API key for model '{args.model}'."
             )
             await io.offer_url(
-                urls.models_and_keys, "Open documentation URL for more info?", acknowledge=True
+                urls.models_and_keys,
+                "Open documentation URL for more info?",
+                acknowledge=True,
             )
             return await graceful_exit(None, 1)
 
@@ -1178,6 +1442,16 @@ async def main_async(
     lint_cmds = parse_lint_cmds(args.lint_cmd, io)
     if lint_cmds is None:
         return await graceful_exit(None, 1)
+
+    # Create/attach the git repo before the coder is built. The coder resolves
+    # its repo, root, and repo_map at construction; if the repo is created
+    # afterwards the coder keeps repo=None for the whole session and
+    # repo-backed tools (Grep, git_*, ...) fail with "Not in a git repository."
+    if args.git and not (suppress_pre_init or workspace_configured):
+        git_root = await setup_git(git_root, pre_init_io)
+        if args.gitignore:
+            await check_gitignore(git_root, pre_init_io)
+
     repo = None
     if args.git:
         try:
@@ -1219,8 +1493,6 @@ async def main_async(
         [main_model.weak_model, main_model],
         args.max_chat_history_tokens or main_model.max_chat_history_tokens,
     )
-    if args.cache_prompts and args.map_refresh == "auto":
-        args.map_refresh = "files"
     if not main_model.streaming:
         if args.stream:
             io.tool_warning(
@@ -1255,7 +1527,11 @@ async def main_async(
             args.mcp_servers_files.extend(args.mcp_servers_file_deprecated)
 
         mcp_servers = load_mcp_servers(
-            args.mcp_servers, args.mcp_servers_files, io, args.verbose, args.mcp_transport
+            args.mcp_servers,
+            args.mcp_servers_files,
+            io,
+            args.verbose,
+            args.mcp_transport,
         )
         # Create the manager without connecting. Connections are established
         # later on the coder's event loop (connect_all below for CLI mode, or
@@ -1270,7 +1546,9 @@ async def main_async(
         coder = await Coder.create(
             from_coder=from_coder,
             main_model=main_model,
-            edit_format=args.edit_format,
+            # Agent mode is the startup default; an explicit flag/config/env value
+            # still wins, and reloads keep the session's current mode.
+            edit_format=args.edit_format or (from_coder.edit_format if from_coder else "agent"),
             io=io,
             args=args,
             repo=repo,
@@ -1294,10 +1572,8 @@ async def main_async(
             commands=commands,
             summarizer=summarizer,
             map_refresh=args.map_refresh,
-            cache_prompts=args.cache_prompts,
             map_mul_no_files=args.map_multiplier_no_files,
             map_max_line_length=args.map_max_line_length,
-            num_cache_warming_pings=args.cache_keepalive_pings,
             suggest_shell_commands=args.suggest_shell_commands,
             chat_language=args.chat_language,
             commit_language=args.commit_language,
@@ -1315,6 +1591,18 @@ async def main_async(
             security_config=args.security_config,
         )
 
+        # Auto-load user-owned global hooks (~/.cecli/hooks/ and ~/.cecli/hooks.yml);
+        # project-local hooks are not auto-loaded without explicit user opt-in.
+        try:
+            hook_registry = HookService.get_registry(coder)
+            default_hooks = hook_registry.load_default_hooks()
+            if args.verbose and default_hooks:
+                io.tool_output(
+                    f"Loaded {len(default_hooks)} hooks from default locations:"
+                    f" {', '.join(default_hooks)}"
+                )
+        except Exception as e:
+            io.tool_warning(f"Failed to load default hooks: {e}")
         # Load hooks if specified (after coder creation so they register
         # on the primary agent's per-coder HookManager)
         if args.hooks:
@@ -1348,14 +1636,12 @@ async def main_async(
                     pre_init_io.tool_output()
                 except KeyboardInterrupt:
                     return await graceful_exit(coder, 1)
-        if args.git and not (suppress_pre_init or args.workspaces or args.workspace_name):
-            git_root = await setup_git(git_root, pre_init_io)
-            if args.gitignore:
-                await check_gitignore(git_root, pre_init_io)
     except UnknownEditFormat as err:
         pre_init_io.tool_error(str(err))
         await pre_init_io.offer_url(
-            urls.edit_formats, "Open documentation about edit formats?", acknowledge=True
+            urls.edit_formats,
+            "Open documentation about edit formats?",
+            acknowledge=True,
         )
         return await graceful_exit(None, 1)
     except ValueError as err:
@@ -1367,6 +1653,41 @@ async def main_async(
     # reference so disconnect_all() still runs and MCP client tasks don't
     # leak into asyncio.run() shutdown (which hangs with mcp 2.x stdio tasks).
     coder.mcp_manager = mcp_manager
+
+    # Workflows: register the ``wf:{name}`` sub-agents before any mode runs, so
+    # both scheduler dispatch and /workflows run can spawn them. Registration is
+    # pure registry state; nothing here touches the scheduler DB.
+    _workflows = getattr(args, "_workflows", None) or []
+
+    # Stash the raw workflow sources on the coder so ``/workflows reload`` can
+    # re-resolve the full precedence chain (main_async's locals are long gone).
+    coder.workflows_merged_config = merged_config
+    coder.workflows_config_arg = getattr(args, "workflows", None)
+
+    if _workflows:
+        from cecli.helpers.workflows import register_workflow_subagents
+
+        try:
+            register_workflow_subagents(_workflows)
+        except Exception:
+            logging.exception("workflow sub-agent registration failed")
+
+    # Sweep worktrees left behind by dead processes before the session starts.
+    # Best-effort: a worktree failure must never block startup.
+    try:
+        from cecli.helpers.worktrees import WorktreeManager
+
+        WorktreeManager.sweep_stale()
+    except Exception:
+        logging.warning("worktree sweep failed", exc_info=True)
+
+    # Creator ``agents:`` map: re-read it so the spawn-time override index is
+    # fresh, then register definition entries as dynamic ``creator:<name>``
+    # sub-agents. The map never flows through agent_config.
+    try:
+        refresh_agent_overrides(git_root)
+    except Exception:
+        logging.exception("creator agent registration failed")
 
     if return_coder:
         return coder
@@ -1453,8 +1774,6 @@ async def main_async(
         )
         io.tool_output(f"Cur working dir: {Path.cwd()}")
         io.tool_output(f"Git working dir: {git_root}")
-    if args.stream and args.cache_prompts and args.verbose:
-        io.tool_warning("Cost estimates may be inaccurate when using streaming and caching.")
     if args.load:
         await commands.execute("load", args.load)
     if args.message:
@@ -1481,6 +1800,26 @@ async def main_async(
         return await graceful_exit(coder)
     if args.exit:
         return await graceful_exit(coder)
+
+    # ── Workflow scheduler ────────────────────────────────────────────
+    # Only interactive/daemon sessions reach this point: the one-shot
+    # --message/--exit paths above return before the scheduler can tick.
+    # Auto mode turns it on iff at least one enabled scheduled workflow
+    # exists, so nothing ever touches the coordination DB otherwise.
+    _scheduler_cfg = _scheduler_config(args)
+    if _workflows and _scheduler_enabled(_scheduler_cfg, _workflows):
+        from cecli.helpers.scheduler import SchedulerService
+
+        coder.scheduler = SchedulerService(
+            coder,
+            _workflows,
+            io,
+            tick_seconds=_scheduler_cfg["tick_seconds"],
+            catch_up=_scheduler_cfg["catch_up"],
+            max_catchup=_scheduler_cfg["max_catchup"],
+        )
+        await coder.scheduler.start()
+
     if args.auto_load:
         if await pre_init_io.confirm_ask(
             "Do you want to load your previous session?",
@@ -1492,7 +1831,7 @@ async def main_async(
 
                 session_manager = SessionManager(coder, io)
                 await session_manager.load_session(
-                    args.auto_save_session_name if args.auto_save_session_name else "auto-save",
+                    (args.auto_save_session_name if args.auto_save_session_name else "auto-save"),
                     switch=False,
                 )
             except Exception:
@@ -1542,6 +1881,7 @@ async def main_async(
             # Clean up before full program reload (mirrors while True loop below)
             sys.settrace(None)
             await coder.auto_save_session(force=True)
+            await _stop_scheduler_quietly(coder)
             if coder.mcp_manager and coder.mcp_manager.is_connected:
                 await coder.mcp_manager.disconnect_all()
 
@@ -1562,11 +1902,9 @@ async def main_async(
         return await graceful_exit(coder, return_code)
     while True:
         try:
-            coder.ok_to_warm_cache = bool(args.cache_keepalive_pings)
             await coder.run()
             return await graceful_exit(coder)
         except SwitchCoderSignal as switch:
-            coder.ok_to_warm_cache = False
             await coder.auto_save_session(force=True)
 
             if hasattr(switch, "placeholder") and switch.placeholder is not None:
@@ -1576,7 +1914,6 @@ async def main_async(
 
             if "show_announcements" in kwargs:
                 del kwargs["show_announcements"]
-            kwargs["num_cache_warming_pings"] = 0
             kwargs["args"] = coder.args
 
             for tag in [MessageTag.SYSTEM, MessageTag.EXAMPLES, MessageTag.STATIC]:
@@ -1585,7 +1922,10 @@ async def main_async(
             old_coder = coder
             coder = await Coder.create(**kwargs)
 
-            if old_coder.edit_format in ("agent", "subagent") and coder.edit_format not in (
+            if old_coder.edit_format in (
+                "agent",
+                "subagent",
+            ) and coder.edit_format not in (
                 "agent",
                 "subagent",
             ):
@@ -1606,9 +1946,66 @@ async def main_async(
             # Clean up before full program reload
             sys.settrace(None)
             await coder.auto_save_session(force=True)
+            await _stop_scheduler_quietly(coder)
             if coder.mcp_manager and coder.mcp_manager.is_connected:
                 await coder.mcp_manager.disconnect_all()
             raise
+
+
+def _scheduler_enabled(scheduler_cfg, workflows):
+    """Resolve whether the scheduler should run: explicit ``enabled`` > auto."""
+
+    if scheduler_cfg.get("enabled") is not None:
+        return bool(scheduler_cfg["enabled"])
+
+    return any(getattr(wf, "schedule", None) and getattr(wf, "enabled", True) for wf in workflows)
+
+
+def _scheduler_config(args):
+    """Resolve the ``scheduler`` config object, defaults layered underneath.
+
+    ``args.scheduler`` is a JSON string (the CLI ``--scheduler`` value deep-merged
+    over the config-file object) or ``None`` when unset, in which case the
+    documented defaults apply and ``enabled`` stays ``None`` (auto).
+    """
+
+    defaults = {
+        "enabled": None,
+        "tick_seconds": 60,
+        "catch_up": True,
+        "max_catchup": 1,
+    }
+
+    raw = getattr(args, "scheduler", None)
+
+    if not raw:
+        return dict(defaults)
+
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return dict(defaults)
+
+    if not isinstance(parsed, dict):
+        return dict(defaults)
+
+    return {**defaults, **parsed}
+
+
+async def _stop_scheduler_quietly(coder):
+    """Best-effort scheduler shutdown used by reload/exit paths."""
+
+    import logging
+
+    scheduler = getattr(coder, "scheduler", None)
+    stop = getattr(scheduler, "stop", None)
+    if scheduler is None or not callable(stop) or asyncio.iscoroutinefunction(stop) is not True:
+        return
+
+    try:
+        await stop()
+    except Exception:
+        logging.getLogger(__name__).debug("scheduler stop failed", exc_info=True)
 
 
 def is_first_run_of_new_version(io, verbose=False):
@@ -1665,7 +2062,9 @@ async def check_and_load_imports(io, is_first_run, verbose=False):
                 io.tool_error(str(err))
                 io.tool_output("Error loading required imports. Did you install cecli properly?")
                 await io.offer_url(
-                    urls.install_properly, "Open documentation url for more info?", acknowledge=True
+                    urls.install_properly,
+                    "Open documentation url for more info?",
+                    acknowledge=True,
                 )
                 sys.exit(1)
             if verbose:
@@ -1730,9 +2129,9 @@ async def task(message, setting=None, env=None, force_git_root=None, return_code
         settings_dict["tui"] = False
         settings_dict["yes-always"] = True
 
-        # Add agent-config with skip_cli_confirmations: true as JSON string
+        # Add agent-config with approvals mode yolo as JSON string
         # Merge with existing agent-config if present
-        agent_config = {"skip_cli_confirmations": True}
+        agent_config = {"approvals": {"mode": "yolo"}}
         if "agent-config" in settings_dict:
             try:
                 existing_config = json.loads(settings_dict["agent-config"])
@@ -1773,6 +2172,35 @@ async def graceful_exit(coder=None, exit_code=0):
     if coder:
         if hasattr(coder, "_autosave_future"):
             await coder._autosave_future
+
+        from cecli.helpers import coroutines
+        from cecli.helpers.agents.service import AgentService
+
+        await coroutines.cancel_and_abandon(list(coroutines.background_tasks))
+        agent_service = AgentService.get_instance(coder)
+        agent_tasks = [
+            info.generate_task
+            for info in agent_service.sub_agents.values()
+            if info.generate_task is not None
+        ]
+        await coroutines.cancel_and_abandon(agent_tasks)
+        # Cancel background tasks again before the blocking worktree release:
+        # abandoned tasks can outlive their loop, and re-cancelling them after a
+        # long git operation can hit "Event loop is closed".
+        await coroutines.cancel_and_abandon(list(coroutines.background_tasks))
+        agent_service.cleanup_all_for_parent()
+        await _stop_scheduler_quietly(coder)
+
+        # Release every worktree owned by this process, including ones that were
+        # never attached to a tracked sub-agent. Best-effort on the way out.
+        try:
+            import logging
+
+            from cecli.helpers.worktrees import WorktreeManager
+
+            WorktreeManager.release_all(pid=os.getpid())
+        except Exception:
+            logging.warning("worktree release on exit failed", exc_info=True)
 
         if coder.mcp_manager and coder.mcp_manager.is_connected:
             await coder.mcp_manager.disconnect_all()

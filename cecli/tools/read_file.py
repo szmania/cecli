@@ -39,22 +39,10 @@ class Tool(BaseTool):
         "function": {
             "name": "ReadFile",
             "description": (
-                "Read lines from one or more files. Each returned line carries a virtual identifier "
-                "you can pass straight to EditFile. Batch reads by passing an array of "
-                "{file_path, range_start, range_end} objects."
-                ""
-                "Markers for range_start / range_end:"
-                "  - exact text patterns (preferred usage) (up to 5 lines; anchor on meaningful names like function signatures)"  # noqa
-                "  - '@000' / '000@' for the first / last line"
-                "  - hint suffixes to disambiguate repeated patterns: ' @L<num>' (nearest match), "
-                "    '@A{{regex}}' (closest match after the regex hit), '@B{{regex}}' (closest match before)"
-                "  - when range_start matches one location, range_end accepts '@C<num>' (context both sides), "
-                "    '@P<num>' (lines before the match), '@N<num>' (lines after the match)"
-                ""
-                "File edits may update prefixes of identical lines, requiring re-reading to get fresh identifiers."
-                ""
-                "Large structured ranges (line-number or boundary reads) return a structural outline "
-                "instead of full contents; read in smaller targeted ranges for full detail."
+                "Batch-read line ranges from files. Returned lines carry virtual IDs for WriteFile "
+                "(edits may update duplicate-line IDs; re-read for fresh IDs). "
+                "Large boundary/line-number reads return a structural outline; "
+                "read smaller targeted ranges for full detail."
             ),
             "parameters": {
                 "type": "object",
@@ -66,32 +54,27 @@ class Tool(BaseTool):
                             "properties": {
                                 "file_path": {
                                     "type": "string",
-                                    "description": (
-                                        "The file to read, absolute or relative to the project root."
-                                    ),
+                                    "description": "Abs or project-relative.",
                                 },
                                 "range_start": {
                                     "type": "string",
                                     "description": (
-                                        "The start of the range: an exact text pattern (up to 5 lines), "
-                                        "'@000' for the first line. "
-                                        "Append ' @L<num>' (e.g., 'my_func @L1506') to pick among multiple matches, "
-                                        "or '@A{{regex}}' / '@B{{regex}}' for closest match after/before the regex hit."
+                                        "Exact text (<=5 lines, preferred) or '@000' (BOF). "
+                                        "Disambiguate repeats: ' @L<n>' (nearest), "
+                                        "'@A{{regex}}' (after), '@B{{regex}}' (before)."
                                     ),
                                 },
                                 "range_end": {
                                     "type": "string",
                                     "description": (
-                                        "The end of the range: an exact text pattern (up to 5 lines), '000@' for "
-                                        "the last line. When range_start "
-                                        "matches one location, use '@C<num>' for context on both sides, "
-                                        "'@P<num>' for lines before the match, or '@N<num>' for lines after the match."
+                                        "Exact text (<=5 lines) or '000@' (EOF). "
+                                        "If range_start is unique: '@C<n>' (both sides), "
+                                        "'@P<n>' (before), '@N<n>' (after)."
                                     ),
                                 },
                             },
                             "required": ["file_path", "range_start", "range_end"],
                         },
-                        "description": "Array of read operations to perform.",
                     },
                 },
                 "required": ["read"],
@@ -111,6 +94,7 @@ class Tool(BaseTool):
         Accepts an array of read operations to perform.
         Uses utility functions for path resolution and error handling.
         """
+        from cecli.helpers import mxc
         from cecli.helpers.conversation import ConversationService
 
         already_up_to_date = []
@@ -196,6 +180,21 @@ class Tool(BaseTool):
 
                 # 2. Resolve path
                 abs_path, rel_path = resolve_paths(coder, file_path)
+                try:
+                    mxc.check_read(coder, file_path)
+                except mxc.MxcError as exc:
+                    error_outputs.append(
+                        cls.format_error(
+                            coder,
+                            str(exc),
+                            file_path,
+                            range_start,
+                            range_end,
+                            read_index,
+                        )
+                    )
+                    continue
+
                 if not os.path.exists(abs_path):
                     # Check existence after resolving, as resolve_paths doesn't guarantee existence
                     error_outputs.append(
@@ -249,8 +248,8 @@ class Tool(BaseTool):
                             "prefixed_contents": "",
                             "outline": "",
                             "note": (
-                                f"File {rel_path} is empty. Next: use EditFile with start_line @000 and"
-                                " end_line @000 to write content, or ResourceManager to scaffold —"
+                                f"File {rel_path} is empty. Next: use WriteFile with start_line @000 and"
+                                " end_line @000 to write content, or ManageResources to scaffold —"
                                 " do not call ReadFile again on this empty file."
                             ),
                         }
@@ -457,7 +456,22 @@ class Tool(BaseTool):
 
                 # Generate hashline for the entire file
                 hashed_content, _ = hashline_formatted(content, file_name=abs_path)
-                hashed_lines = hashed_content.splitlines()
+                # HashPos joins logical lines with "\n" and omits a final terminator, so
+                # splitting on "\n" preserves trailing blank lines that splitlines() drops.
+                # An empty file has no logical lines; split("\n") would yield [""].
+                hashed_lines = hashed_content.split("\n") if content else []
+                if not hashed_lines:
+                    error_outputs.append(
+                        cls.format_error(
+                            coder,
+                            f"No displayable lines in file: {file_path}",
+                            file_path,
+                            range_start,
+                            range_end,
+                            read_index,
+                        )
+                    )
+                    continue
 
                 # Extract the context window from hashed lines
                 # context_hashed_lines = hashed_lines[start_line_idx : end_line_idx + 1]
